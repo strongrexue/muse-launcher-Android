@@ -257,6 +257,8 @@ public class MainActivity extends AppCompatActivity {
     private PermissionRequest pendingPermissionRequest;
     private String[] pendingPermissionResources;
     private boolean fullscreen;
+    /** 全屏（侧栏隐藏）态下抽屉被左缘手势临时浮现中：关闭后自动回到隐藏态，不改持久化标记 */
+    private boolean drawerPeek;
     private float edgeStartX;
     private long edgeDownAt;
     private float fabDownRawX;
@@ -426,7 +428,16 @@ public class MainActivity extends AppCompatActivity {
         }, 3500L);
 
         btnRailExpand.setOnClickListener(v -> drawerLayout.openDrawer(drawerContent));
-        btnCollapse.setOnClickListener(v -> drawerLayout.closeDrawer(drawerContent));
+        // 与 Windows 版一致：抽屉头部「<」把整个侧边栏（rail + 抽屉入口）收起进入沉浸态；
+        // 沉浸态临时浮现抽屉时该按钮变「>」，点它固定侧栏恢复常驻。
+        // 单纯关抽屉仍可点遮罩/按返回/选号完成，不依赖这个按钮。
+        btnCollapse.setOnClickListener(v -> {
+            if (fullscreen) {
+                exitFullscreen();
+            } else {
+                enterFullscreen();
+            }
+        });
         btnThemeToggle.setOnClickListener(v -> setDarkTheme(!darkTheme, true));
         btnDrawerThemeToggle.setOnClickListener(v -> setDarkTheme(!darkTheme, true));
         btnRailAdd.setOnClickListener(v -> addAccount());
@@ -482,6 +493,21 @@ public class MainActivity extends AppCompatActivity {
                 if (drawerView == drawerContent && taskBoardEnabled && showingTaskTab && taskListDirty) {
                     renderTaskBoard(true);
                 }
+                if (drawerView == drawerContent) updateCollapseButton();
+            }
+
+            @Override
+            public void onDrawerClosed(@NonNull View drawerView) {
+                if (drawerView != drawerContent) return;
+                if (drawerPeek) {
+                    // 临时浮现结束（选号/点遮罩/返回都会走到这里）：
+                    // 重新锁住抽屉，rail 保持隐藏，沉浸态不变
+                    drawerPeek = false;
+                    if (fullscreen) {
+                        drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_LOCKED_CLOSED);
+                    }
+                }
+                updateCollapseButton();
             }
         });
         applyThemeToNativeUi();
@@ -525,7 +551,7 @@ public class MainActivity extends AppCompatActivity {
                     boolean swipeIn = dx > dp(24);
                     boolean tap = Math.abs(dx) < dp(8)
                             && (SystemClock.uptimeMillis() - edgeDownAt) < 500;
-                    if (swipeIn || tap) exitFullscreen();
+                    if (swipeIn || tap) peekSidebar();
                     return true;
                 }
                 default:
@@ -1351,20 +1377,47 @@ public class MainActivity extends AppCompatActivity {
         if (fullscreen) return;
         fullscreen = true;
         store.setFullscreen(true);
+        drawerPeek = false;
         rail.setVisibility(View.GONE);
         edgeSwipe.setVisibility(View.VISIBLE);
         // 锁定抽屉，避免左缘手势先被抽屉拦截
         drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_LOCKED_CLOSED);
         drawerLayout.closeDrawer(drawerContent);
+        updateCollapseButton();
     }
 
     private void exitFullscreen() {
         if (!fullscreen) return;
         fullscreen = false;
         store.setFullscreen(false);
+        drawerPeek = false;
         rail.setVisibility(View.VISIBLE);
         edgeSwipe.setVisibility(View.GONE);
         drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_UNLOCKED);
+        drawerLayout.closeDrawer(drawerContent);
+        updateCollapseButton();
+    }
+
+    /**
+     * 沉浸态下左缘划出/轻点：临时浮现抽屉（浮在网页之上，不改变持久化的隐藏状态）。
+     * 选号、点遮罩或按返回关掉抽屉后，由 DrawerListener 重新锁定，侧栏自动再隐藏；
+     * 想常驻显示时，点浮现抽屉头部的「>」（即 btnCollapse，此时语义为固定侧栏）。
+     */
+    private void peekSidebar() {
+        if (!fullscreen || drawerPeek) return;
+        drawerPeek = true;
+        drawerLayout.setDrawerLockMode(DrawerLayout.LOCK_MODE_UNLOCKED);
+        drawerLayout.openDrawer(drawerContent);
+        updateCollapseButton();
+    }
+
+    /** 抽屉头部按钮双语义：常驻态「<」隐藏侧栏；临时浮现态「>」固定侧栏 */
+    private void updateCollapseButton() {
+        if (btnCollapse == null) return;
+        boolean pin = fullscreen && drawerPeek;
+        btnCollapse.setImageResource(pin ? R.drawable.ic_chevron_right : R.drawable.ic_chevron_left);
+        btnCollapse.setContentDescription(getString(
+                pin ? R.string.cd_pin_sidebar : R.string.cd_hide_sidebar));
     }
 
     // ---------- WebView（每账号独立实例） ----------
@@ -1911,6 +1964,16 @@ public class MainActivity extends AppCompatActivity {
             long changedId = data != null ? data.getLongExtra("account_id", -1) : -1;
             if (changedId >= 0) AvatarStore.evict(changedId);
             renderAccounts();
+            // CK 导入成功回流：自动切到该账号（switchTo 会应用它自己的代理并关抽屉）
+            // 并刷新页面，让刚写入的登录态立刻生效、肉眼可见
+            boolean cookieImported = data != null
+                    && data.getBooleanExtra("cookie_imported", false);
+            if (cookieImported && changedId >= 0 && store.findById(changedId) != null
+                    && switchTo(changedId, true)) {
+                WebView wv = webViews.get(changedId);
+                if (wv != null) wv.reload();
+                refreshLogged(true);
+            }
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);
@@ -3358,6 +3421,9 @@ public class MainActivity extends AppCompatActivity {
             exitCustomFullscreenVideo();
         } else if (drawerLayout == null) {
             finish();
+        } else if (drawerPeek) {
+            // 临时浮现态按返回只关抽屉（关后由 DrawerListener 重新锁定、自动再隐藏），不固定侧栏
+            drawerLayout.closeDrawer(drawerContent);
         } else if (fullscreen) {
             exitFullscreen();
         } else if (drawerLayout.isDrawerOpen(drawerContent)) {
