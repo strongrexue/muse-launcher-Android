@@ -91,7 +91,7 @@
     <string name="cd_hide_sidebar">Hide sidebar</string>
     <string name="cd_pin_sidebar">Pin sidebar (keep it visible)</string>
     <string name="config_cookie_title">Cookie import (CK sign-in)</string>
-    <string name="config_cookie_hint">Sign in to muse.ai in a browser, export its cookies with Cookie-Editor (Header String is the most reliable), then paste them here. Cookies are written only into this account's isolated profile — never saved to a file or logged.</string>
+    <string name="config_cookie_hint">Sign in to muse.ai in a browser, export its cookies with Cookie-Editor (Header String is the most reliable), then paste them here. Cookies are written only into this account\'s isolated profile — never saved to a file or logged.</string>
     <string name="config_cookie_ph">Paste cookies: Header String / JSON object / JSON array</string>
     <string name="config_cookie_import">Import cookies</string>
     <string name="config_cookie_importing">Importing…</string>
