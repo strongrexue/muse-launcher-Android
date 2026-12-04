@@ -40,7 +40,7 @@ public class ProxyHelper {
             }
             ProxyConfig config = new ProxyConfig.Builder()
                     .addProxyRule(target)
-                    .addDirect()
+                    // PMO 维护补丁：去掉上游的 addDirect() 兜底——代理失败绝不直连，防多账号串 IP
                     .build();
             controller.setProxyOverride(config, EXEC, () -> {
             });
