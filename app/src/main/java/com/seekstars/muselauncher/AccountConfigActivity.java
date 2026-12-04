@@ -25,6 +25,7 @@ import android.widget.Toast;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
 
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -54,6 +55,10 @@ public class AccountConfigActivity extends AppCompatActivity {
     private TextView detectBtn;
     private TextView testBtn;
     private TextView testStatus;
+    private EditText cookieInput;
+    private TextView cookieStatus;
+    private TextView cookieImportBtn;
+    private boolean importingCookies = false;
 
     /** 头像图片草稿：选择后仅驻内存预览，点保存才写盘（失败/取消不污染正在使用的配置） */
     private byte[] pendingPng;
@@ -100,6 +105,10 @@ public class AccountConfigActivity extends AppCompatActivity {
         detectBtn = findViewById(R.id.cfgProxyDetect);
         testBtn = findViewById(R.id.cfgProxyTest);
         testStatus = findViewById(R.id.cfgProxyStatus);
+        cookieInput = findViewById(R.id.cfgCookieInput);
+        cookieStatus = findViewById(R.id.cfgCookieStatus);
+        cookieImportBtn = findViewById(R.id.cfgCookieImport);
+        cookieImportBtn.setOnClickListener(v -> importCookies());
 
         findViewById(R.id.cfgBack).setOnClickListener(v -> finish());
         findViewById(R.id.cfgSave).setOnClickListener(v -> save());
@@ -359,6 +368,70 @@ public class AccountConfigActivity extends AppCompatActivity {
         ShortcutsHelper.refresh(this, account, AvatarStore.shortcutIcon(this, account));
         updateTile();
         return true;
+    }
+
+    // ---------- Cookie 导入（CK 登录） ----------
+
+    /**
+     * 解析粘贴的 Cookie 并写入本账号 Profile；成功后回主界面自动切到该账号并刷新，
+     * 让登录态立刻可见。失败原因直接显示在本卡片的状态行，不静默。
+     * CK 只进 Profile 的 Cookie 存储：不落文件、不写日志，用完清空输入框。
+     */
+    private void importCookies() {
+        if (importingCookies) return;
+        CookieImportHelper.ParseResult parsed =
+                CookieImportHelper.parse(cookieInput.getText().toString());
+        if (parsed.error != null) {
+            showCookieStatus(cookieErrorText(parsed.error), false);
+            return;
+        }
+        // 与创建快捷方式一致：有未保存改动先入库，
+        // 否则导入后切号用的还是旧代理/旧名称（CK 必须配该账号自己的代理用）
+        if (hasUnsavedChanges() && !persist()) return;
+        importingCookies = true;
+        cookieImportBtn.setEnabled(false);
+        cookieImportBtn.setText(R.string.config_cookie_importing);
+        showCookieStatus("", true);
+        final long targetId = account.id;
+        CookieImportHelper.importIntoProfile(targetId, parsed.cookies, (imported, error) -> {
+            importingCookies = false;
+            if (isFinishing() || isDestroyed()) return;
+            cookieImportBtn.setEnabled(true);
+            cookieImportBtn.setText(R.string.config_cookie_import);
+            if (error != null) {
+                showCookieStatus(cookieErrorText(error), false);
+                return;
+            }
+            showCookieStatus(getString(R.string.config_cookie_ok, imported), true);
+            cookieInput.setText("");
+            Intent result = new Intent()
+                    .putExtra("account_id", targetId)
+                    .putExtra("cookie_imported", true);
+            setResult(RESULT_OK, result);
+            handler.postDelayed(this::finish, 700);
+        });
+    }
+
+    private String cookieErrorText(String error) {
+        if (CookieImportHelper.ERR_EMPTY.equals(error)) {
+            return getString(R.string.config_cookie_empty);
+        }
+        if (CookieImportHelper.ERR_NO_SESSION.equals(error)) {
+            return getString(R.string.config_cookie_no_sess);
+        }
+        if (CookieImportHelper.ERR_PROFILE.equals(error)) {
+            return getString(R.string.config_cookie_profile);
+        }
+        if (CookieImportHelper.ERR_VERIFY.equals(error)) {
+            return getString(R.string.config_cookie_verify);
+        }
+        return getString(R.string.config_cookie_bad);
+    }
+
+    private void showCookieStatus(String text, boolean ok) {
+        cookieStatus.setText(text);
+        cookieStatus.setTextColor(ContextCompat.getColor(this,
+                ok ? R.color.green : R.color.text_muted));
     }
 
     // ---------- 代理测活 ----------
