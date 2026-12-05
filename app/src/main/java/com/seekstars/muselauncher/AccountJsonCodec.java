@@ -23,7 +23,14 @@ final class AccountJsonCodec {
                 o.put("avatar", a.avatar);
                 o.put("hasImage", a.hasImage);
                 if (a.shortcutToken != null) o.put("shortcut_token", a.shortcutToken);
-                o.put("proxy", a.proxy);
+                o.put("proxy_home", a.proxyHome);
+                o.put("proxy_outside", a.proxyOutside);
+                o.put("proxy_mode", ProxyResolver.normalizeMode(a.proxyMode));
+                // 旧版兼容镜像：回退到旧版本时仍能用上一个代理（家里优先）
+                String mirror = !a.proxyHome.isEmpty() ? a.proxyHome
+                        : !a.proxyOutside.isEmpty() ? a.proxyOutside
+                        : (a.proxy != null ? a.proxy : "");
+                o.put("proxy", mirror);
                 JSONArray tagArr = new JSONArray();
                 for (String t : a.tags) tagArr.put(t);
                 o.put("tags", tagArr);
@@ -60,6 +67,14 @@ final class AccountJsonCodec {
                 a.shortcutToken = token instanceof String && !((String) token).isEmpty()
                         ? (String) token : null;
                 a.proxy = o.optString("proxy", "");
+                a.proxyHome = o.optString("proxy_home", "");
+                a.proxyOutside = o.optString("proxy_outside", "");
+                a.proxyMode = ProxyResolver.normalizeMode(o.optString("proxy_mode", ""));
+                // 旧数据只有单 proxy 字段：按 host 私有判定迁入家里/外面
+                ProxyResolver.migrateLegacy(a);
+                // proxy 字段收敛为生效镜像（家里优先），供仍读它的旧路径使用
+                a.proxy = !a.proxyHome.isEmpty() ? a.proxyHome
+                        : !a.proxyOutside.isEmpty() ? a.proxyOutside : a.proxy;
                 JSONArray tagArr = o.optJSONArray("tags");
                 if (tagArr != null) {
                     for (int j = 0; j < tagArr.length(); j++) {

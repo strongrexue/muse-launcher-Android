@@ -50,7 +50,15 @@ public class AccountConfigActivity extends AppCompatActivity {
     private TextView avatarClearBtn;
     private EditText avatarInput;
     private EditText nameInput;
-    private EditText proxyInput;
+    private EditText proxyHomeInput;
+    private EditText proxyOutsideInput;
+    private TextView modeAutoBtn;
+    private TextView modeHomeBtn;
+    private TextView modeOutsideBtn;
+    /** 当前选中的代理模式（草稿，保存时才入库） */
+    private String proxyModeSel = ProxyResolver.MODE_AUTO;
+    /** 本次测活测的是哪个输入框：true=家里，false=外面 */
+    private boolean testTargetHome = true;
     private EditText tagsInput;
     private TextView detectBtn;
     private TextView testBtn;
@@ -100,7 +108,11 @@ public class AccountConfigActivity extends AppCompatActivity {
         avatarClearBtn = findViewById(R.id.cfgAvatarClear);
         avatarInput = findViewById(R.id.cfgAvatar);
         nameInput = findViewById(R.id.cfgName);
-        proxyInput = findViewById(R.id.cfgProxy);
+        proxyHomeInput = findViewById(R.id.cfgProxyHome);
+        proxyOutsideInput = findViewById(R.id.cfgProxyOutside);
+        modeAutoBtn = findViewById(R.id.cfgProxyModeAuto);
+        modeHomeBtn = findViewById(R.id.cfgProxyModeHome);
+        modeOutsideBtn = findViewById(R.id.cfgProxyModeOutside);
         tagsInput = findViewById(R.id.cfgTags);
         detectBtn = findViewById(R.id.cfgProxyDetect);
         testBtn = findViewById(R.id.cfgProxyTest);
@@ -114,6 +126,9 @@ public class AccountConfigActivity extends AppCompatActivity {
         findViewById(R.id.cfgSave).setOnClickListener(v -> save());
         testBtn.setOnClickListener(v -> testProxy());
         detectBtn.setOnClickListener(v -> detectProxy());
+        modeAutoBtn.setOnClickListener(v -> selectMode(ProxyResolver.MODE_AUTO));
+        modeHomeBtn.setOnClickListener(v -> selectMode(ProxyResolver.MODE_HOME));
+        modeOutsideBtn.setOnClickListener(v -> selectMode(ProxyResolver.MODE_OUTSIDE));
 
         // 头像图片：系统文件选择器（位图 + SVG），解码裁方后仅存草稿，保存时才写盘
         pickImage = registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
@@ -132,7 +147,10 @@ public class AccountConfigActivity extends AppCompatActivity {
 
         avatarInput.setText(account.avatar);
         nameInput.setText(account.name);
-        proxyInput.setText(account.proxy);
+        proxyHomeInput.setText(account.proxyHome);
+        proxyOutsideInput.setText(account.proxyOutside);
+        proxyModeSel = ProxyResolver.normalizeMode(account.proxyMode);
+        updateModeButtons();
         tagsInput.setText(TextUtils.join(", ", account.tags));
         if (savedInstanceState != null) {
             pendingPng = savedInstanceState.getByteArray("avatar_png");
@@ -165,16 +183,42 @@ public class AccountConfigActivity extends AppCompatActivity {
         }
 
         // 调试入口：预填代理 + 自动测活/自动保存（真机无法 adb 触摸，用于验证与配置代理）
+        // 预填值按 host 私有判定落到家里/外面输入框，与升级迁移同一规则
         String preset = getIntent().getStringExtra("proxy_preset");
         if (preset != null) {
-            proxyInput.setText(preset);
+            testTargetHome = ProxyResolver.isPrivateHost(preset);
+            (testTargetHome ? proxyHomeInput : proxyOutsideInput).setText(preset);
             if (getIntent().getBooleanExtra("proxy_save", false)) {
                 pendingSave = true;
-                proxyInput.post(this::testProxy);
+                proxyHomeInput.post(this::testProxyPreset);
             } else if (getIntent().getBooleanExtra("proxy_autotest", false)) {
-                proxyInput.post(this::testProxy);
+                proxyHomeInput.post(this::testProxyPreset);
             }
         }
+    }
+
+    private void testProxyPreset() {
+        testProxy(testTargetHome);
+    }
+
+    private void selectMode(String mode) {
+        proxyModeSel = ProxyResolver.normalizeMode(mode);
+        updateModeButtons();
+    }
+
+    /** 模式三段按钮的选中态刷新（选中 = 蓝底白字，其余 = 灰底） */
+    private void updateModeButtons() {
+        styleModeBtn(modeAutoBtn, ProxyResolver.MODE_AUTO.equals(proxyModeSel));
+        styleModeBtn(modeHomeBtn, ProxyResolver.MODE_HOME.equals(proxyModeSel));
+        styleModeBtn(modeOutsideBtn, ProxyResolver.MODE_OUTSIDE.equals(proxyModeSel));
+    }
+
+    private void styleModeBtn(TextView btn, boolean selected) {
+        if (btn == null) return;
+        btn.setBackground(ContextCompat.getDrawable(this,
+                selected ? R.drawable.bg_editbtn_ok : R.drawable.bg_editbtn));
+        btn.setTextColor(selected ? 0xFFFFFFFF
+                : ContextCompat.getColor(this, R.color.btn_gray_text));
     }
 
     @Override
@@ -195,7 +239,7 @@ public class AccountConfigActivity extends AppCompatActivity {
         handler.removeCallbacksAndMessages(null);
         // 恢复当前账号的代理（测活时临时改过全局代理）
         Account cur = store.findById(store.getCurrentId());
-        ProxyHelper.apply(cur != null ? cur.proxy : "");
+        ProxyHelper.apply(cur != null ? ProxyResolver.fallback(cur).proxy : "");
         super.onDestroy();
     }
 
@@ -296,8 +340,15 @@ public class AccountConfigActivity extends AppCompatActivity {
             String clipped = name.length() > 16 ? name.substring(0, 16) : name;
             if (!TextUtils.equals(clipped, account.name)) return true;
         }
-        String proxy = proxyInput.getText().toString().trim();
-        if (!TextUtils.equals(proxy, account.proxy != null ? account.proxy : "")) return true;
+        String proxyHome = proxyHomeInput.getText().toString().trim();
+        if (!TextUtils.equals(proxyHome, account.proxyHome != null ? account.proxyHome : "")) {
+            return true;
+        }
+        String proxyOutside = proxyOutsideInput.getText().toString().trim();
+        if (!TextUtils.equals(proxyOutside,
+                account.proxyOutside != null ? account.proxyOutside : "")) return true;
+        if (!TextUtils.equals(proxyModeSel,
+                ProxyResolver.normalizeMode(account.proxyMode))) return true;
         String tags = TextUtils.join(", ", account.tags);
         return !TextUtils.equals(tagsInput.getText().toString().trim(), tags);
     }
@@ -344,7 +395,13 @@ public class AccountConfigActivity extends AppCompatActivity {
         account.avatar = AvatarTile.normalize(avatarInput.getText().toString());
         String name = nameInput.getText().toString().trim();
         if (!name.isEmpty()) account.name = name.length() > 16 ? name.substring(0, 16) : name;
-        account.proxy = proxyInput.getText().toString().trim();
+        account.proxyHome = proxyHomeInput.getText().toString().trim();
+        account.proxyOutside = proxyOutsideInput.getText().toString().trim();
+        account.proxyMode = proxyModeSel;
+        // 旧字段镜像与运行时解析结果一并收敛，保存后由主界面重新解析生效代理
+        account.proxy = !account.proxyHome.isEmpty() ? account.proxyHome : account.proxyOutside;
+        account.effectiveProxy = null;
+        account.effectiveSource = "";
         List<String> tags = new ArrayList<>();
         for (String t : tagsInput.getText().toString().split("[,，]")) {
             String tag = t.trim();
@@ -436,9 +493,16 @@ public class AccountConfigActivity extends AppCompatActivity {
 
     // ---------- 代理测活 ----------
 
+    /** 测活按钮：家里填了测家里，只填了外面测外面 */
     private void testProxy() {
+        testProxy(!proxyHomeInput.getText().toString().trim().isEmpty());
+    }
+
+    private void testProxy(boolean homeField) {
         if (testing) return;
-        final String proxy = proxyInput.getText().toString().trim();
+        testTargetHome = homeField;
+        final String proxy = (homeField ? proxyHomeInput : proxyOutsideInput)
+                .getText().toString().trim();
         if (proxy.isEmpty()) {
             testStatus.setText(R.string.config_proxy_empty);
             return;
@@ -510,7 +574,8 @@ public class AccountConfigActivity extends AppCompatActivity {
                 detecting = false;
                 detectBtn.setEnabled(true);
                 if (port > 0) {
-                    proxyInput.setText(proxyUrlForPort(port));
+                    // 本机 Clash 是家里场景的代理，填入家里输入框
+                    proxyHomeInput.setText(proxyUrlForPort(port));
                     testStatus.setText(getString(R.string.config_proxy_detect_found, port));
                 } else {
                     testStatus.setText(R.string.config_proxy_detect_none);

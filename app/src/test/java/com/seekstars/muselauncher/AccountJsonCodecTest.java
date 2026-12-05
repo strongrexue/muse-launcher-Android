@@ -112,6 +112,49 @@ public class AccountJsonCodecTest {
         }
     }
 
+    /** 双地址字段：完整往返 */
+    @Test
+    public void roundTrip_preservesDualProxy() {
+        List<Account> l = new ArrayList<>();
+        Account a = new Account(3, "双地址");
+        a.proxyHome = "http://192.168.124.250:57881";
+        a.proxyOutside = "http://u:p@129.146.44.145:57881";
+        a.proxyMode = ProxyResolver.MODE_AUTO;
+        l.add(a);
+        String json = AccountJsonCodec.toJson(l);
+        List<Account> back = AccountJsonCodec.fromJsonOrNull(json);
+        assertEquals(1, back.size());
+        assertEquals("http://192.168.124.250:57881", back.get(0).proxyHome);
+        assertEquals("http://u:p@129.146.44.145:57881", back.get(0).proxyOutside);
+        assertEquals(ProxyResolver.MODE_AUTO, back.get(0).proxyMode);
+    }
+
+    /** 旧版数据迁移：私有 IP 的单 proxy 进家里，公网域名进外面，模式 auto */
+    @Test
+    public void legacyProxy_migratesByHost() {
+        List<Account> out = AccountJsonCodec.fromJsonOrNull(
+                "[{\"id\":1,\"name\":\"a\",\"proxy\":\"http://192.168.124.250:57881\"},"
+                        + "{\"id\":2,\"name\":\"b\",\"proxy\":\"http://lucky.example.com:57882\"}]");
+        assertEquals(2, out.size());
+        assertEquals("http://192.168.124.250:57881", out.get(0).proxyHome);
+        assertEquals("", out.get(0).proxyOutside);
+        assertEquals(ProxyResolver.MODE_AUTO, out.get(0).proxyMode);
+        assertEquals("", out.get(1).proxyHome);
+        assertEquals("http://lucky.example.com:57882", out.get(1).proxyOutside);
+    }
+
+    /** 已有新字段时以新字段为准，不被旧 proxy 覆盖 */
+    @Test
+    public void newFields_winOverLegacyProxy() {
+        List<Account> out = AccountJsonCodec.fromJsonOrNull(
+                "[{\"id\":1,\"name\":\"a\",\"proxy\":\"http://9.9.9.9:1\","
+                        + "\"proxy_home\":\"http://10.0.0.8:7890\",\"proxy_outside\":\"\","
+                        + "\"proxy_mode\":\"home\"}]");
+        assertEquals(1, out.size());
+        assertEquals("http://10.0.0.8:7890", out.get(0).proxyHome);
+        assertEquals(ProxyResolver.MODE_HOME, out.get(0).proxyMode);
+    }
+
     /** 旧数据 + hasImage 非法类型：回退默认值，不影响其余字段 */
     @Test
     public void malformedImageField_fallsBackToDefaults() {

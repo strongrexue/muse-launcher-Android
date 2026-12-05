@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 待确认请求徽标：红色圆角 pill（抽屉行）/ 近圆形（rail 计数气泡）共用 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/del_btn_bg" />
+    <corners android:radius="99dp" />
+</shape>

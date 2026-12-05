@@ -14,8 +14,18 @@ public class Account {
 
     /** 桌面快捷方式令牌：创建 pinned shortcut 时生成，启动时校验（防第三方 intent 冒开账号） */
     public String shortcutToken;
-    /** 代理地址，空 = 跟随系统网络 */
+    /** 旧版单代理地址：仅作升级迁移来源与写盘镜像，新代码请用 proxyHome/proxyOutside */
     public String proxy = "";
+    /** 家里代理（局域网可达地址），空 = 未配置 */
+    public String proxyHome = "";
+    /** 外面代理（公网可达地址），空 = 未配置 */
+    public String proxyOutside = "";
+    /** 代理模式：auto（默认）/ home / outside，取值见 ProxyResolver */
+    public String proxyMode = ProxyResolver.MODE_AUTO;
+    /** 当前生效代理（运行时解析结果，不持久化）；null = 尚未解析 */
+    public String effectiveProxy;
+    /** 当前生效代理来源：ProxyResolver.SOURCE_HOME / SOURCE_OUTSIDE / ""（不持久化） */
+    public String effectiveSource = "";
     /** 标签（侧栏可按标签搜索） */
     public List<String> tags = new ArrayList<>();
     /** 登录态：运行时从 CookieManager 探测，不持久化 */

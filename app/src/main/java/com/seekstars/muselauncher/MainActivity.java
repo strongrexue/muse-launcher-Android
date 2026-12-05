@@ -17,6 +17,10 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
@@ -58,12 +62,14 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -89,6 +95,7 @@ import androidx.webkit.WebViewFeature;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -114,6 +121,8 @@ public class MainActivity extends AppCompatActivity {
     private static final String AUTH_COOKIE_MARKER = "hatch_sess=";
 
     private AccountsStore store;
+    /** 网络变化时重新解析当前账号的生效代理（家里/外面自动切换） */
+    private ConnectivityManager.NetworkCallback networkCallback;
     private ProfileStore profileStore;
     private boolean darkTheme = true;
 
@@ -232,6 +241,18 @@ public class MainActivity extends AppCompatActivity {
     /** 临时用于捕获 window.open / target="_blank" 的桥接 WebView，防止泄漏 */
     private final Set<WebView> transientPopups = new HashSet<>();
     private WebView currentWebView;
+    /** 侧边栏待确认请求：accountId → 最近一轮检测到的待确认请求（运行时状态，不持久化） */
+    private final Map<Long, List<PendingRequestDetector.PendingRequest>> pendingByAccount =
+            new HashMap<>();
+    private boolean pendingPollActive;
+    private final Runnable pendingPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!pendingPollActive) return;
+            pollPendingRequests();
+            mainHandler.postDelayed(this, PendingRequestDetector.POLL_INTERVAL_MS);
+        }
+    };
     private Context cachedThemedContext;
     private boolean timersPaused;
     private boolean inBackground;
@@ -558,6 +579,8 @@ public class MainActivity extends AppCompatActivity {
                     return true;
             }
         });
+
+        registerNetworkCallback();
 
         Intent launchIntent = getIntent();
         boolean shortcutIntent = ShortcutsHelper.isShortcutIntent(launchIntent);
@@ -1958,8 +1981,7 @@ public class MainActivity extends AppCompatActivity {
         }
         if (requestCode == REQ_CONFIG && resultCode == RESULT_OK && store != null) {
             store.reload();
-            Account cur = store.findById(store.getCurrentId());
-            if (cur != null) ProxyHelper.apply(cur.proxy);
+            resolveCurrentAccountProxy();
             // 头像图片可能已更新，失效该账号的内存缓存再重渲染
             long changedId = data != null ? data.getLongExtra("account_id", -1) : -1;
             if (changedId >= 0) AvatarStore.evict(changedId);
@@ -2000,12 +2022,13 @@ public class MainActivity extends AppCompatActivity {
         checkStoreNotice();
         renderAccounts();
         refreshLogged(false);
-        Account cur = store.findById(store.getCurrentId());
-        ProxyHelper.apply(cur != null ? cur.proxy : "");
+        resolveCurrentAccountProxy();
+        startPendingPolling();
     }
 
     @Override
     protected void onPause() {
+        stopPendingPolling();
         if (currentWebView != null && autoApproveLevel < AutoApproveHelper.LEVEL_FULL_BACKGROUND) {
             currentWebView.onPause();
         }
@@ -2203,7 +2226,75 @@ public class MainActivity extends AppCompatActivity {
         }
         activeWebDownloads.clear();
         downloadExecutor.shutdownNow();
+        if (networkCallback != null) {
+            try {
+                ConnectivityManager cm =
+                        (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(networkCallback);
+            } catch (Exception ignored) {
+            }
+            networkCallback = null;
+        }
         super.onDestroy();
+    }
+
+    /** 监听网络变化（换 Wi-Fi/蜂窝、出门回家）：变化后重新解析当前账号生效代理 */
+    private void registerNetworkCallback() {
+        try {
+            ConnectivityManager cm =
+                    (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    runOnUiThread(() -> resolveCurrentAccountProxy());
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    runOnUiThread(() -> resolveCurrentAccountProxy());
+                }
+            };
+            cm.registerNetworkCallback(new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build(), networkCallback);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * 解析并应用当前账号的生效代理（双地址自动切换的统一入口）：
+     * 启动/切号走 switchTo 的同步回退先行，本方法负责 Auto 模式的探测定案；
+     * 结果同步回 store 中的账号对象并刷新列表上的「家里/外面」标记。
+     */
+    private void resolveCurrentAccountProxy() {
+        if (store == null || isFinishing() || isDestroyed()) return;
+        Account cur = store.findById(store.getCurrentId());
+        if (cur == null) {
+            ProxyHelper.apply("");
+            return;
+        }
+        final long id = cur.id;
+        final String prevProxy = cur.effectiveProxy;
+        ProxyHelper.resolveAndApply(cur, (account, result) -> {
+            if (store == null || isFinishing() || isDestroyed()) return;
+            Account now = store.findById(id);
+            if (now == null) return;
+            // store.reload 可能已换过对象引用，把结果同步到现行对象上
+            now.effectiveProxy = result.proxy;
+            now.effectiveSource = result.source;
+            if (now.id != store.getCurrentId()) {
+                // 已切号：过期结果刚覆盖了全局代理，立即按现行账号重新解析纠正
+                resolveCurrentAccountProxy();
+                return;
+            }
+            renderAccounts();
+            // 生效代理在页面尚未加载完成时变更：重载让新代理真正接管，避免停在旧代理的错误页
+            if (prevProxy != null && !result.proxy.equals(prevProxy)
+                    && currentWebView != null && !webLoaded.get((int) id, false)) {
+                currentWebView.reload();
+            }
+        });
     }
 
     // ---------- 下载目录配置 + 媒体与文件下载 ----------
@@ -2347,7 +2438,10 @@ public class MainActivity extends AppCompatActivity {
             Profile p = profileStore != null ? profileStore.getProfile(profileName(accountId)) : null;
             if (p != null) accountCookies = p.getCookieManager();
             Account acct = store != null ? store.findById(accountId) : null;
-            if (acct != null && acct.proxy != null) accountProxy = acct.proxy;
+            if (acct != null) {
+                accountProxy = acct.effectiveProxy != null
+                        ? acct.effectiveProxy : ProxyResolver.fallback(acct).proxy;
+            }
         } catch (Exception ignored) {
         }
 
@@ -3152,7 +3246,11 @@ public class MainActivity extends AppCompatActivity {
     private String currentAccountProxy() {
         if (store == null) return "";
         Account cur = store.findById(store.getCurrentId());
-        return (cur != null && cur.proxy != null) ? cur.proxy.trim() : "";
+        if (cur == null) return "";
+        // 已解析过用解析结果（含 Auto 探测结论），否则按回退规则同步推导
+        return cur.effectiveProxy != null
+                ? cur.effectiveProxy.trim()
+                : ProxyResolver.fallback(cur).proxy.trim();
     }
 
     private void checkForUpdates(boolean userInitiated) {
@@ -3455,7 +3553,7 @@ public class MainActivity extends AppCompatActivity {
     private void addAccount() {
         // 新环境继承当前账号的代理：国内直连 muse.ai 不通，空代理的新环境必然卡在加载（问题 2）
         Account prev = store.findById(store.getCurrentId());
-        Account a = store.addDefault(prev != null ? prev.proxy : null);
+        Account a = prev != null ? store.addDefaultInheriting(prev) : store.addDefault();
         editId = -1;
         confirmDelId = -1;
         switchTo(a.id, true);
@@ -3466,10 +3564,15 @@ public class MainActivity extends AppCompatActivity {
         Account a = store.findById(id);
         if (a == null) return false;
         Account previous = store.findById(store.getCurrentId());
-        ProxyHelper.apply(a.proxy);
+        // 先按回退规则同步应用生效代理（不等待探测），随后异步探测定案
+        ProxyResolver.Result initial = ProxyResolver.fallback(a);
+        a.effectiveProxy = initial.proxy;
+        a.effectiveSource = initial.source;
+        ProxyHelper.apply(initial.proxy);
         WebView target = getOrCreateWebView(a);
         if (target == null) {
-            ProxyHelper.apply(previous != null ? previous.proxy : "");
+            ProxyHelper.apply(previous != null
+                    ? ProxyResolver.fallback(previous).proxy : "");
             return false;
         }
         // 目标准备成功后才发布选中账号，避免失败时画面/代理/账号互相错位。
@@ -3518,6 +3621,8 @@ public class MainActivity extends AppCompatActivity {
 
         if (animate) showSplashFor(a);
         drawerLayout.closeDrawer(drawerContent);
+        // 切号定案：Auto 模式下探测家里代理可达性，结果可能二次切换生效代理
+        resolveCurrentAccountProxy();
         return true;
     }
 
@@ -3653,6 +3758,206 @@ public class MainActivity extends AppCompatActivity {
         emptyState.setVisibility(store.all().isEmpty() ? View.VISIBLE : View.GONE);
         drawerEmpty.setVisibility(!q.isEmpty() && shown == 0 ? View.VISIBLE : View.GONE);
         updateBackToMuseButton();
+    }
+
+    // ---------- 侧边栏待确认请求（检测轮询 / 徽标 / 浮层确认） ----------
+
+    private void startPendingPolling() {
+        if (pendingPollActive) return;
+        pendingPollActive = true;
+        mainHandler.post(pendingPollRunnable);
+    }
+
+    private void stopPendingPolling() {
+        pendingPollActive = false;
+        mainHandler.removeCallbacks(pendingPollRunnable);
+    }
+
+    /** 一轮检测：只探已登录且 WebView 已加载完成的账号；未登录/未加载直接清徽标并跳过 */
+    private void pollPendingRequests() {
+        if (store == null) return;
+        Set<Long> aliveIds = new HashSet<>();
+        for (Account a : store.all()) {
+            aliveIds.add(a.id);
+            WebView wv = webViews.get(a.id);
+            boolean ready = a.logged && wv != null
+                    && Boolean.TRUE.equals(webLoaded.get((int) a.id));
+            if (!ready) {
+                if (pendingByAccount.remove(a.id) != null) renderAccountsIfIdle();
+                continue;
+            }
+            detectPendingFor(a.id, wv);
+        }
+        // 清理已删除账号的残留状态
+        if (pendingByAccount.keySet().retainAll(aliveIds)) renderAccountsIfIdle();
+    }
+
+    private void detectPendingFor(final long accountId, WebView wv) {
+        String url;
+        try {
+            url = wv.getUrl();
+        } catch (Exception ignored) {
+            return;
+        }
+        // 不在 muse.ai 页面（空白页/外部页）时跳过本轮，保留上轮结果防闪烁
+        if (url == null || !url.contains("muse.ai")) return;
+        try {
+            wv.evaluateJavascript(PendingRequestDetector.buildDetectScript(), value -> {
+                List<PendingRequestDetector.PendingRequest> found =
+                        PendingRequestDetector.parseResult(value);
+                List<PendingRequestDetector.PendingRequest> old = pendingByAccount.get(accountId);
+                if (found.isEmpty() && old == null) return;
+                if (found.equals(old)) return;
+                if (found.isEmpty()) {
+                    pendingByAccount.remove(accountId);
+                } else {
+                    pendingByAccount.put(accountId, found);
+                }
+                renderAccountsIfIdle();
+            });
+        } catch (Exception ignored) {
+            // 检测异常（页面销毁中途等）不影响主流程，下一轮重试
+        }
+    }
+
+    /** 检测结果变化后刷新账号列表；用户正在重命名/删除确认时不打断（与登录态探测同一口径） */
+    private void renderAccountsIfIdle() {
+        if (editId == -1 && confirmDelId == -1) renderAccounts();
+    }
+
+    /** 抽屉行上的待确认 pill 徽标（点击打开浮层，不触发整行切号） */
+    private View makePendingBadge(Context tc, final Account a, int count) {
+        TextView badge = new TextView(this);
+        badge.setText(getString(R.string.pending_badge_fmt, count));
+        badge.setTextColor(0xFFFFFFFF);
+        badge.setTextSize(11f);
+        badge.setTypeface(Typeface.DEFAULT_BOLD);
+        badge.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_pending_badge));
+        badge.setPadding(dp(9), dp(4), dp(9), dp(4));
+        badge.setContentDescription(getString(R.string.pending_cd_fmt, a.name, count));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(6);
+        badge.setLayoutParams(lp);
+        badge.setOnClickListener(v -> showPendingRequests(a.id));
+        return badge;
+    }
+
+    /** rail 头像右上角的待确认计数气泡（点击打开浮层，不触发切号） */
+    private View makeRailPendingBadge(Context tc, final Account a, int count) {
+        TextView badge = new TextView(this);
+        badge.setText(String.valueOf(count));
+        badge.setTextColor(0xFFFFFFFF);
+        badge.setTextSize(10.5f);
+        badge.setTypeface(Typeface.DEFAULT_BOLD);
+        badge.setGravity(Gravity.CENTER);
+        badge.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_pending_badge));
+        badge.setContentDescription(getString(R.string.pending_cd_fmt, a.name, count));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(19), dp(19),
+                Gravity.TOP | Gravity.END);
+        lp.rightMargin = dp(1);
+        lp.topMargin = dp(1);
+        badge.setLayoutParams(lp);
+        badge.setOnClickListener(v -> showPendingRequests(a.id));
+        return badge;
+    }
+
+    /** 待确认浮层：列出该账号全部待确认请求的问题与选项，点选项即在该账号页面里点对应按钮 */
+    private void showPendingRequests(final long accountId) {
+        Account a = store.findById(accountId);
+        List<PendingRequestDetector.PendingRequest> list = pendingByAccount.get(accountId);
+        if (a == null || list == null || list.isEmpty()) {
+            renderAccountsIfIdle();
+            return;
+        }
+        Context tc = themedContext();
+        int colorText = ContextCompat.getColor(tc, R.color.text_primary);
+        int colorLine = ContextCompat.getColor(tc, R.color.line);
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(6), dp(20), dp(6));
+
+        final AlertDialog[] dialogHolder = new AlertDialog[1];
+        for (int i = 0; i < list.size(); i++) {
+            final PendingRequestDetector.PendingRequest req = list.get(i);
+            final int reqIndex = i;
+            TextView q = new TextView(this);
+            q.setText(req.question.isEmpty()
+                    ? getString(R.string.pending_question_fallback) : req.question);
+            q.setTextColor(colorText);
+            q.setTextSize(14f);
+            q.setTypeface(Typeface.DEFAULT_BOLD);
+            q.setPadding(0, dp(8), 0, dp(8));
+            content.addView(q);
+            for (int j = 0; j < req.options.size(); j++) {
+                final int optIndex = j;
+                final String optText = req.options.get(j);
+                Button btn = new Button(this);
+                btn.setText(optText);
+                btn.setAllCaps(false);
+                btn.setTextSize(13.5f);
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                blp.bottomMargin = dp(8);
+                btn.setLayoutParams(blp);
+                btn.setOnClickListener(v -> {
+                    if (dialogHolder[0] != null) dialogHolder[0].dismiss();
+                    clickPendingOption(accountId, reqIndex, optIndex, optText);
+                });
+                content.addView(btn);
+            }
+            if (i < list.size() - 1) {
+                View divider = new View(this);
+                divider.setBackgroundColor(colorLine);
+                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+                dlp.topMargin = dp(6);
+                dlp.bottomMargin = dp(6);
+                divider.setLayoutParams(dlp);
+                content.addView(divider);
+            }
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content);
+        dialogHolder[0] = new AlertDialog.Builder(this)
+                .setTitle(getString(R.string.pending_dialog_title_fmt, a.name))
+                .setView(scroll)
+                .setNegativeButton(R.string.btn_cancel, null)
+                .show();
+    }
+
+    /**
+     * 在目标账号 WebView 里点击浮层所选的选项按钮（不切换当前账号窗口）；
+     * 点击后短延时对该账号重新检测，刷新徽标。
+     */
+    private void clickPendingOption(final long accountId, int requestIndex, int optionIndex,
+                                    String optionText) {
+        WebView wv = webViews.get(accountId);
+        if (wv == null) {
+            Toast.makeText(this, R.string.pending_toast_gone, Toast.LENGTH_SHORT).show();
+            pendingByAccount.remove(accountId);
+            renderAccountsIfIdle();
+            return;
+        }
+        try {
+            wv.evaluateJavascript(
+                    PendingRequestDetector.buildClickScript(requestIndex, optionIndex, optionText),
+                    value -> {
+                        String result = PendingRequestDetector.unwrapEvaluateValue(value);
+                        if (PendingRequestDetector.CLICK_STALE.equals(result)) {
+                            Toast.makeText(this, R.string.pending_toast_stale,
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                        mainHandler.postDelayed(() -> {
+                            WebView w2 = webViews.get(accountId);
+                            if (w2 != null) detectPendingFor(accountId, w2);
+                        }, 900);
+                    });
+        } catch (Exception ignored) {
+            // 点击脚本异常不影响主流程；轮询会把徽标刷新到最新状态
+        }
     }
 
     private void refreshTaskBoardVisibility() {
@@ -3997,6 +4302,11 @@ public class MainActivity extends AppCompatActivity {
         dlp.bottomMargin = dp(2);
         wrap.addView(dot, dlp);
 
+        List<PendingRequestDetector.PendingRequest> pending = pendingByAccount.get(a.id);
+        if (pending != null && !pending.isEmpty()) {
+            wrap.addView(makeRailPendingBadge(tc, a, pending.size()));
+        }
+
         row.setOnClickListener(v -> switchTo(a.id, true));
         return row;
     }
@@ -4104,6 +4414,8 @@ public class MainActivity extends AppCompatActivity {
         info.addView(name);
 
         String status = getString(a.logged ? R.string.status_logged : R.string.status_not_logged);
+        String proxySrc = proxySourceText(a);
+        if (proxySrc != null) status = status + " · " + proxySrc;
         SpannableString ss = new SpannableString("●  " + status);
         ss.setSpan(new ForegroundColorSpan(a.logged ? colorGreen : colorDotOff),
                 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -4117,6 +4429,10 @@ public class MainActivity extends AppCompatActivity {
         info.addView(sub);
 
         row.addView(info);
+        List<PendingRequestDetector.PendingRequest> pending = pendingByAccount.get(a.id);
+        if (pending != null && !pending.isEmpty()) {
+            row.addView(makePendingBadge(tc, a, pending.size()));
+        }
         row.addView(makeIconBtn(tc, R.drawable.ic_settings, colorIcon, R.drawable.bg_rail_btn,
                 getString(R.string.cd_config), v -> openConfig(a.id)));
         row.addView(makeIconBtn(tc, R.drawable.ic_pencil, colorIcon, R.drawable.bg_rail_btn,
@@ -4134,6 +4450,27 @@ public class MainActivity extends AppCompatActivity {
 
         row.setOnClickListener(v -> switchTo(a.id, true));
         return row;
+    }
+
+    /**
+     * 账号行上的生效代理来源文案：「代理：家里 / 外面」。
+     * 已解析用解析结果；未解析时仅固定模式能定案，Auto 返回 null（解析完成后刷新补上）；
+     * 未配任何代理返回 null 不显示。
+     */
+    private String proxySourceText(Account a) {
+        boolean configured = !a.proxyHome.trim().isEmpty()
+                || !a.proxyOutside.trim().isEmpty() || !a.proxy.trim().isEmpty();
+        if (!configured) return null;
+        String source = a.effectiveSource;
+        if (source == null || source.isEmpty()) {
+            String mode = ProxyResolver.normalizeMode(a.proxyMode);
+            if (ProxyResolver.MODE_HOME.equals(mode)) source = ProxyResolver.SOURCE_HOME;
+            else if (ProxyResolver.MODE_OUTSIDE.equals(mode)) source = ProxyResolver.SOURCE_OUTSIDE;
+            else return null;
+        }
+        if (ProxyResolver.SOURCE_HOME.equals(source)) return getString(R.string.account_proxy_home);
+        if (ProxyResolver.SOURCE_OUTSIDE.equals(source)) return getString(R.string.account_proxy_outside);
+        return null;
     }
 
     /** 账号头像磁贴：图片头像（圆角位图）优先，否则文字磁贴（按字宽自动缩放，双字不换行不裁切） */

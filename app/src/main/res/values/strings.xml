@@ -142,6 +142,15 @@
     <string name="config_proxy">Proxy</string>
     <string name="config_proxy_ph">e.g. 127.0.0.1:7890 or socks5://127.0.0.1:1080</string>
     <string name="config_proxy_hint">Leave blank to use system network. Supports http / https / socks5.</string>
+    <string name="config_proxy_home">Home proxy</string>
+    <string name="config_proxy_outside">Outside proxy</string>
+    <string name="config_proxy_mode">Mode</string>
+    <string name="config_proxy_mode_auto">Auto</string>
+    <string name="config_proxy_mode_home">Home</string>
+    <string name="config_proxy_mode_outside">Outside</string>
+    <string name="config_proxy_dual_hint">Auto mode: use the home proxy when it is reachable, otherwise fall back to the outside proxy automatically.</string>
+    <string name="account_proxy_home">Proxy: Home</string>
+    <string name="account_proxy_outside">Proxy: Outside</string>
     <string name="config_proxy_detect">Detect</string>
     <string name="config_proxy_detecting">Detecting local Clash ports…</string>
     <string name="config_proxy_saved">Saved to account</string>
@@ -232,4 +241,10 @@
     <string name="task_default_summary_waiting">Waiting for review confirmation</string>
     <string name="task_default_summary_done">Response completed</string>
     <string name="task_default_summary_evicted">Page hibernated; tap to view latest status</string>
+    <string name="pending_badge_fmt">Pending %d</string>
+    <string name="pending_cd_fmt">%1$s has %2$d pending request(s); tap to review</string>
+    <string name="pending_dialog_title_fmt">Pending requests · %s</string>
+    <string name="pending_question_fallback">Confirmation requested</string>
+    <string name="pending_toast_gone">That page is closed; open the account to confirm</string>
+    <string name="pending_toast_stale">The page changed; refreshed the list</string>
 </resources>

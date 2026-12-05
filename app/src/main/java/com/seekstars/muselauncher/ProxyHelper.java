@@ -1,10 +1,16 @@
 package com.seekstars.muselauncher;
 
+import android.os.Handler;
+import android.os.Looper;
+
 import androidx.webkit.ProxyConfig;
 import androidx.webkit.ProxyController;
 import androidx.webkit.WebViewFeature;
 
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 按账号应用/清除 WebView 代理。
@@ -46,6 +52,59 @@ public class ProxyHelper {
             });
             lastApplied = target;
         } catch (Exception ignored) {
+        }
+    }
+
+    public interface ResolveCallback {
+        /** 在主线程回调；result 为最终生效代理解析结果 */
+        void onResolved(Account account, ProxyResolver.Result result);
+    }
+
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final AtomicInteger RESOLVE_SEQ = new AtomicInteger();
+
+    /**
+     * 解析账号的生效代理并应用：先按回退规则同步应用（切号不等待），
+     * Auto 模式且家里/外面都配了时再后台探测家里代理 TCP 可达性（约 1.5 秒超时），
+     * 探测结果若不同则二次应用并回调。过期探测结果（已有更新的解析在跑）直接丢弃。
+     */
+    public static void resolveAndApply(Account account, ResolveCallback callback) {
+        if (account == null) {
+            apply("");
+            return;
+        }
+        ProxyResolver.Result first = ProxyResolver.fallback(account);
+        account.effectiveProxy = first.proxy;
+        account.effectiveSource = first.source;
+        apply(first.proxy);
+        if (!ProxyResolver.needsProbe(account)) {
+            if (callback != null) callback.onResolved(account, first);
+            return;
+        }
+        final int seq = RESOLVE_SEQ.incrementAndGet();
+        final String homeProxy = account.proxyHome;
+        new Thread(() -> {
+            boolean reachable = probeReachable(homeProxy, ProxyResolver.PROBE_TIMEOUT_MS);
+            MAIN.post(() -> {
+                if (seq != RESOLVE_SEQ.get()) return; // 已有更新的解析，丢弃过期结果
+                ProxyResolver.Result result = ProxyResolver.resolve(account, reachable);
+                account.effectiveProxy = result.proxy;
+                account.effectiveSource = result.source;
+                apply(result.proxy);
+                if (callback != null) callback.onResolved(account, result);
+            });
+        }, "proxy-probe").start();
+    }
+
+    /** 探测代理端点 TCP 可达性（与配置页测活同一思路：能连上即视为可用） */
+    public static boolean probeReachable(String proxy, int timeoutMs) {
+        String host = ProxyResolver.hostOf(proxy);
+        if (host.isEmpty()) return false;
+        try (Socket s = new Socket()) {
+            s.connect(new InetSocketAddress(host, ProxyResolver.portOf(proxy)), timeoutMs);
+            return true;
+        } catch (Exception e) {
+            return false;
         }
     }
 

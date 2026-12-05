@@ -142,6 +142,15 @@
     <string name="config_proxy">代理</string>
     <string name="config_proxy_ph">如 127.0.0.1:7890 或 socks5://127.0.0.1:1080</string>
     <string name="config_proxy_hint">留空则跟随系统网络，支持 http / https / socks5。</string>
+    <string name="config_proxy_home">家里代理</string>
+    <string name="config_proxy_outside">外面代理</string>
+    <string name="config_proxy_mode">代理模式</string>
+    <string name="config_proxy_mode_auto">自动</string>
+    <string name="config_proxy_mode_home">家里</string>
+    <string name="config_proxy_mode_outside">外面</string>
+    <string name="config_proxy_dual_hint">自动模式：在家连得通家里代理就用它，出门连不通时自动切换到外面代理。</string>
+    <string name="account_proxy_home">代理：家里</string>
+    <string name="account_proxy_outside">代理：外面</string>
     <string name="config_proxy_detect">探测</string>
     <string name="config_proxy_detecting">正在探测本机 Clash 端口…</string>
     <string name="config_proxy_saved">已保存到账号</string>
@@ -232,4 +241,10 @@
     <string name="task_default_summary_waiting">等待审核确认</string>
     <string name="task_default_summary_done">回复已完成</string>
     <string name="task_default_summary_evicted">页面已休眠回收，点击查看最新状态</string>
+    <string name="pending_badge_fmt">待确认 %d</string>
+    <string name="pending_cd_fmt">%1$s 有 %2$d 个待确认请求，点击查看</string>
+    <string name="pending_dialog_title_fmt">待确认请求 · %s</string>
+    <string name="pending_question_fallback">待确认请求</string>
+    <string name="pending_toast_gone">该账号页面已关闭，请打开账号确认</string>
+    <string name="pending_toast_stale">页面已变化，已刷新列表</string>
 </resources>

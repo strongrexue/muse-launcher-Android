@@ -138,6 +138,22 @@ public class AccountsStore {
         Account a = addDefault();
         if (inheritProxy != null && !inheritProxy.isEmpty()) {
             a.proxy = inheritProxy;
+            // 继承的单代理同样按私有判定落到家里/外面，保持双地址语义一致
+            ProxyResolver.migrateLegacy(a);
+            save();
+        }
+        return a;
+    }
+
+    /** 新建账号并继承指定账号的双地址代理与模式，返回新账号。 */
+    public synchronized Account addDefaultInheriting(Account inheritFrom) {
+        Account a = addDefault();
+        if (inheritFrom != null) {
+            a.proxy = inheritFrom.proxy;
+            a.proxyHome = inheritFrom.proxyHome;
+            a.proxyOutside = inheritFrom.proxyOutside;
+            a.proxyMode = ProxyResolver.normalizeMode(inheritFrom.proxyMode);
+            ProxyResolver.migrateLegacy(a);
             save();
         }
         return a;
