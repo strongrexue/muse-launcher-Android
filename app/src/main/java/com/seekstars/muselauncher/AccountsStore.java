@@ -34,6 +34,7 @@ public class AccountsStore {
     private static final String KEY_SYNC_DEVICE_ID = "nas_sync_device_id";
     private static final String KEY_SYNC_LAST_AT = "nas_sync_last_at";
     private static final String KEY_SYNC_LAST_ERROR = "nas_sync_last_error";
+    private static final String KEY_SYNC_LAST_NOTE = "nas_sync_last_note";
     private static final String KEY_SYNC_TOMBSTONES = "nas_sync_tombstones";
     private static final String KEY_SYNC_CK_HASHES = "nas_sync_ck_hashes";
     private static final String KEY_SYNC_STAMPED = "nas_sync_stamped";
@@ -402,6 +403,16 @@ public class AccountsStore {
 
     public synchronized void setSyncLastError(String error) {
         prefs.putString(KEY_SYNC_LAST_ERROR, error == null ? "" : error);
+    }
+
+    /** 上次同步的一次性提示（如自动合并了重复账号）；无提示为空，每轮同步按本轮结果覆写 */
+    public synchronized String getSyncLastNote() {
+        String v = prefs.getString(KEY_SYNC_LAST_NOTE, "");
+        return v == null ? "" : v;
+    }
+
+    public synchronized void setSyncLastNote(String note) {
+        prefs.putString(KEY_SYNC_LAST_NOTE, note == null ? "" : note);
     }
 
     /** 已删除账号的同步墓碑 JSON（SyncAccount 数组序列化，同步层维护） */

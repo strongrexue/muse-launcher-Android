@@ -203,6 +203,7 @@ final class NasSync {
                     applyResult(host, outcome);
                     store.setSyncLastAt(System.currentTimeMillis());
                     store.setSyncLastError("");
+                    store.setSyncLastNote(outcome.dedupNote);
                     host.finished(null, manual);
                 });
             } catch (Exception e) {
@@ -228,6 +229,8 @@ final class NasSync {
         /** 胜出的账号顺序（syncId 列表）；null = 两边都未提供，本地顺序不动 */
         List<String> winnerOrder;
         long orderUpdatedAt;
+        /** 本轮自动合并重复账号的提示文案；无合并时为 "" */
+        String dedupNote = "";
     }
 
     /** 后台线程：补全快照（背景指纹/CK 新鲜度）→ 拉远端 → 合并 → 传背景 → 回写文档 → 下载背景 */
@@ -329,6 +332,10 @@ final class NasSync {
         outcome.importCkIds = merged.importCkIds;
         outcome.winnerOrder = orderResult.winnerOrder;
         outcome.orderUpdatedAt = orderResult.orderUpdatedAt;
+        if (!merged.dedupedNames.isEmpty()) {
+            outcome.dedupNote = ctx.getString(R.string.sync_dedup_note,
+                    String.join(", ", merged.dedupedNames));
+        }
         return outcome;
     }
 

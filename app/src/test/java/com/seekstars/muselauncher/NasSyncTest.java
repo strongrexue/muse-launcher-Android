@@ -309,6 +309,130 @@ public class NasSyncTest {
         assertFalse(res.downloadBgIds.contains("remote-2")); // 墓碑不拉背景
     }
 
+    // ---------- 防重复合并（去重） ----------
+
+    private static SyncAccount dupRec(String id, String name, String home, String outside,
+                                      long updatedAt, String ck, long ckUpdatedAt) {
+        SyncAccount a = rec(id);
+        a.name = name;
+        a.proxyHome = home;
+        a.proxyOutside = outside;
+        a.updatedAt = updatedAt;
+        a.ck = ck;
+        a.ckUpdatedAt = ckUpdatedAt;
+        return a;
+    }
+
+    private static SyncAccount byId(SyncMerger.Result res, String id) {
+        for (SyncAccount a : res.merged) {
+            if (a.id.equals(id)) return a;
+        }
+        return null;
+    }
+
+    @Test
+    public void dedupe_sameNameSameProxies_mergesAndTombstones() {
+        // 两端各建过同一个号：本地 acc-a 字段旧但 CK 新，远端 acc-b 字段新但 CK 旧
+        SyncAccount l = dupRec("acc-a", "Worker_02", "http://h:1", "http://o:2",
+                100, "hatch_sess=A", 500);
+        SyncAccount r = dupRec("acc-b", "Worker_02", "http://h:1", "http://o:2",
+                200, "hatch_sess=B", 300);
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r)));
+        assertEquals(2, res.merged.size());
+        // 幸存者 = updatedAt 较新的 acc-b，保留其 id
+        SyncAccount survivor = byId(res, "acc-b");
+        assertFalse(survivor.deleted);
+        assertEquals(200, survivor.updatedAt);
+        // CK 取组内 ckUpdatedAt 较新的一方（acc-a 的 500），并给幸存者产生导入动作
+        assertEquals("hatch_sess=A", survivor.ck);
+        assertEquals(500, survivor.ckUpdatedAt);
+        assertTrue(res.importCkIds.contains("acc-b"));
+        // 败者转墓碑（updatedAt 盖为当前时间，让删除能传播）
+        SyncAccount loser = byId(res, "acc-a");
+        assertTrue(loser.deleted);
+        assertTrue(loser.updatedAt >= 200);
+        assertFalse(res.importCkIds.contains("acc-a"));
+        assertEquals(List.of("Worker_02"), res.dedupedNames);
+        assertTrue(res.docChanged);
+    }
+
+    @Test
+    public void dedupe_localSurvivor_adoptsNewerRemoteCk() {
+        // 幸存者在本地（字段更新），CK 却是远端那份更新 → CK 换成远端的并产生导入
+        SyncAccount l = dupRec("acc-a", "W", "http://h:1", "", 300, "hatch_sess=L", 100);
+        SyncAccount r = dupRec("acc-b", "W", "http://h:1", "", 200, "hatch_sess=R", 400);
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r)));
+        SyncAccount survivor = byId(res, "acc-a");
+        assertFalse(survivor.deleted);
+        assertEquals("hatch_sess=R", survivor.ck);
+        assertEquals(400, survivor.ckUpdatedAt);
+        assertTrue(res.importCkIds.contains("acc-a"));
+        assertTrue(byId(res, "acc-b").deleted);
+        assertEquals(List.of("W"), res.dedupedNames);
+    }
+
+    @Test
+    public void dedupe_sameNameDifferentProxy_notMerged() {
+        SyncAccount l = dupRec("acc-a", "W", "http://h:1", "http://o:2", 100, "", 0);
+        SyncAccount r = dupRec("acc-b", "W", "http://h:1", "http://o:3", 200, "", 0);
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r)));
+        assertFalse(byId(res, "acc-a").deleted);
+        assertFalse(byId(res, "acc-b").deleted);
+        assertTrue(res.dedupedNames.isEmpty());
+    }
+
+    @Test
+    public void dedupe_differentNameSameProxy_notMerged() {
+        SyncAccount l = dupRec("acc-a", "W1", "http://h:1", "http://o:2", 100, "", 0);
+        SyncAccount r = dupRec("acc-b", "W2", "http://h:1", "http://o:2", 200, "", 0);
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r)));
+        assertFalse(byId(res, "acc-a").deleted);
+        assertFalse(byId(res, "acc-b").deleted);
+        assertTrue(res.dedupedNames.isEmpty());
+    }
+
+    @Test
+    public void dedupe_nameCaseSensitive_notMerged() {
+        SyncAccount l = dupRec("acc-a", "Worker", "http://h:1", "", 100, "", 0);
+        SyncAccount r = dupRec("acc-b", "worker", "http://h:1", "", 200, "", 0);
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r)));
+        assertFalse(byId(res, "acc-a").deleted);
+        assertFalse(byId(res, "acc-b").deleted);
+        assertTrue(res.dedupedNames.isEmpty());
+    }
+
+    @Test
+    public void dedupe_threeRecords_oneSurvivor() {
+        SyncAccount a = dupRec("acc-a", "W", "http://h:1", "", 100, "", 0);
+        SyncAccount c = dupRec("acc-c", "W", "http://h:1", "", 300, "", 0);
+        SyncAccount b = dupRec("acc-b", "W", "http://h:1", "", 200, "", 0);
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(a, c)), new ArrayList<>(List.of(b)));
+        assertEquals(3, res.merged.size());
+        assertFalse(byId(res, "acc-c").deleted);
+        assertTrue(byId(res, "acc-a").deleted);
+        assertTrue(byId(res, "acc-b").deleted);
+        assertEquals(List.of("W"), res.dedupedNames);
+    }
+
+    @Test
+    public void dedupe_existingTombstoneNotCounted() {
+        // 一边是存活、一边已是墓碑：不是重复账号，不触发去重（墓碑照常传播删除）
+        SyncAccount l = dupRec("acc-a", "W", "http://h:1", "", 100, "", 0);
+        SyncAccount r = dupRec("acc-b", "W", "http://h:1", "", 200, "", 0);
+        r.deleted = true;
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r)));
+        assertFalse(byId(res, "acc-a").deleted);
+        assertTrue(byId(res, "acc-b").deleted);
+        assertTrue(res.dedupedNames.isEmpty());
+    }
+
     // ---------- 记录 JSON / 标签 ----------
 
     @Test

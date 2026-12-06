@@ -19,6 +19,9 @@ import java.util.Set;
  *   合并结果的 sha 与本地不同 → 需要下载（downloadBg），与远端不同 → 需要上传（uploadBg），
  *   按 sha 判断而不是只看时间戳，保证同步幂等、不会反复传同一张图；
  * - deleted=true 的墓碑只要字段组胜出就保留在合并结果里（本地据此删号），不参与 CK/背景传输。
+ * - 最后做一轮防重复合并：存活记录里名称与双代理都相同但 id 不同的，判定为两端各建过
+ *   的同一个账号，只留 updatedAt 较新的一个（数据仍按三路时间戳从组内取最新），
+ *   其余转墓碑，合并掉的名字记进 Result.dedupedNames 供状态文案提示。
  *
  * docChanged 表示合并结果与远端文档不一致、需要回写（PUT）。
  */
@@ -32,6 +35,8 @@ final class SyncMerger {
         final Set<String> downloadBgIds = new LinkedHashSet<>();
         /** 需要把本地背景图上传到 NAS 的账号 id */
         final Set<String> uploadBgIds = new LinkedHashSet<>();
+        /** 本轮被自动去重合并掉的重复账号名（幸存者名，供状态文案提示用户） */
+        final List<String> dedupedNames = new ArrayList<>();
         boolean docChanged;
     }
 
@@ -109,7 +114,104 @@ final class SyncMerger {
             if (!m.sameContentAs(r)) result.docChanged = true;
             result.merged.add(m);
         }
+        dedupe(result, localById, remoteById);
         return result;
+    }
+
+    // ---------- 同步防重复合并 ----------
+
+    /**
+     * 去重：两端各手工建过同一个账号时，syncId 不同、按 id 合并只能并存成双份。
+     * 对合并后的存活记录按「名称完全相同（大小写敏感）且 proxyHome 与 proxyOutside
+     * 都相同」分组，组内有多个不同 id 时判定为同一账号：
+     *
+     * - 幸存者 = updatedAt 较新的记录（平局取合并列表中先出现的一个），保留其 id；
+     * - CK / 背景仍按各自的时间戳规则从组内取最新（与三路合并同口径），
+     *   幸存者最终 CK 与本地现值不同（或本地根本没有幸存者这条）时产生 importCk，
+     *   避免本地那份较新的 CK 随着败者账号被删而丢失；
+     * - 其余记录就地转成墓碑（deleted=true、updatedAt=当前时间），让删除正常传播，
+     *   同时把它们从 CK/背景传输集合里摘掉；
+     * - 名称相同但任一代理不同、或代理相同但名称不同，都不合并。
+     */
+    private static void dedupe(Result result, Map<String, SyncAccount> localById,
+                               Map<String, SyncAccount> remoteById) {
+        Map<String, List<SyncAccount>> groups = new LinkedHashMap<>();
+        for (SyncAccount m : result.merged) {
+            if (m.deleted) continue;
+            // 无名记录是未初始化的退化数据（真实账号必有名字），不参与去重判定
+            if (m.name == null || m.name.isEmpty()) continue;
+            String key = m.name + "\u0000" + m.proxyHome + "\u0000" + m.proxyOutside;
+            groups.computeIfAbsent(key, k -> new ArrayList<>()).add(m);
+        }
+        long now = System.currentTimeMillis();
+        for (List<SyncAccount> group : groups.values()) {
+            if (group.size() < 2) continue;
+            SyncAccount survivor = group.get(0);
+            for (SyncAccount m : group) {
+                if (m.updatedAt > survivor.updatedAt) survivor = m;
+            }
+            // CK：组内 ckUpdatedAt 最大且非空的一份胜出（与三路合并的 CK 规则同口径）
+            SyncAccount ckWinner = null;
+            for (SyncAccount m : group) {
+                if (m.ck != null && !m.ck.isEmpty()
+                        && (ckWinner == null || m.ckUpdatedAt > ckWinner.ckUpdatedAt)) {
+                    ckWinner = m;
+                }
+            }
+            if (ckWinner != null && ckWinner != survivor
+                    && (ckWinner.ckUpdatedAt > survivor.ckUpdatedAt
+                    || survivor.ck == null || survivor.ck.isEmpty())) {
+                survivor.ck = ckWinner.ck;
+                survivor.ckUpdatedAt = ckWinner.ckUpdatedAt;
+            }
+            // 背景：组内 bgUpdatedAt 最大的一份胜出
+            SyncAccount bgWinner = survivor;
+            for (SyncAccount m : group) {
+                if (m.bgUpdatedAt > bgWinner.bgUpdatedAt) bgWinner = m;
+            }
+            boolean bgChanged = bgWinner != survivor;
+            if (bgChanged) {
+                survivor.hasBackground = bgWinner.hasBackground;
+                survivor.bgSha256 = bgWinner.bgSha256;
+                survivor.bgUpdatedAt = bgWinner.bgUpdatedAt;
+            }
+            // 传输集合重整：败者全部摘除；幸存者按合并结果与本地/远端现值重新判定
+            for (SyncAccount m : group) {
+                if (m == survivor) continue;
+                result.importCkIds.remove(m.id);
+                result.downloadBgIds.remove(m.id);
+                result.uploadBgIds.remove(m.id);
+            }
+            if (bgChanged && !survivor.deleted) {
+                result.downloadBgIds.remove(survivor.id);
+                result.uploadBgIds.remove(survivor.id);
+                if (survivor.hasBackground) {
+                    SyncAccount ls = localById.get(survivor.id);
+                    SyncAccount rs = remoteById.get(survivor.id);
+                    if (ls == null || !survivor.bgSha256.equals(ls.bgSha256)) {
+                        // 本地没有这张图（或没有幸存者这条）：以下载为准拉回来
+                        result.downloadBgIds.add(survivor.id);
+                    } else if (rs == null || !survivor.bgSha256.equals(rs.bgSha256)) {
+                        result.uploadBgIds.add(survivor.id);
+                    }
+                }
+            }
+            // 幸存者最终 CK 与本地现值不同（含本地没有幸存者这条）→ 导入，
+            // 保证组内最新 CK 不随败者账号被删而丢失
+            if (survivor.ck != null && !survivor.ck.isEmpty()) {
+                SyncAccount ls = localById.get(survivor.id);
+                if (ls == null || !survivor.ck.equals(ls.ck)) {
+                    result.importCkIds.add(survivor.id);
+                }
+            }
+            for (SyncAccount m : group) {
+                if (m == survivor) continue;
+                m.deleted = true;
+                m.updatedAt = now;
+            }
+            result.dedupedNames.add(survivor.name);
+            result.docChanged = true;
+        }
     }
 
     // ---------- 账号顺序合并（文档级，与账号字段合并相互独立） ----------

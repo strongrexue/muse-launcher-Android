@@ -10,8 +10,8 @@ android {
         applicationId "com.seekstars.muselauncher"
         minSdk 29
         targetSdk 34
-        versionCode 13
-        versionName "1.5.6-pmo1"
+        versionCode 15
+        versionName "1.5.8-pmo1"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -21,12 +21,26 @@ android {
         buildConfig true
     }
 
+    signingConfigs {
+        release {
+            // 正式签名参数只从环境变量读（CI 由 Secrets 注入 keystore 路径与口令）。
+            // ANDROID_KEYSTORE_PATH 缺失时本配置留空，release 构建回退 debug 签名保本地开发。
+            def ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+            if (ksPath) {
+                storeFile file(ksPath)
+                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig signingConfigs.debug
+            signingConfig System.getenv("ANDROID_KEYSTORE_PATH") ? signingConfigs.release : signingConfigs.debug
         }
     }
 

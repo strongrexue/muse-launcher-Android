@@ -190,6 +190,32 @@ public class MainActivity extends AppCompatActivity {
     private Dialog globalSettingsDialog;
     /** 全局设置弹窗里的同步状态行（同步结束时回写，弹窗关掉后置空） */
     private TextView syncStatusView;
+    /** 全局代理检测：弹窗里的控件引用（弹窗重开时换新，关掉后回调写旧控件也无副作用） */
+    private TextView proxyCheckSubView;
+    private TextView proxyCheckBtnView;
+    private TextView proxyCheckSummaryView;
+    private LinearLayout proxyCheckResultsView;
+    private final AtomicBoolean proxyCheckRunning = new AtomicBoolean(false);
+    /** 上次全局代理检测的结果（只存内存，弹窗重开时按此重绘） */
+    private List<ProxyCheckRow> lastProxyCheckRows;
+    private long lastProxyCheckAt;
+
+    /** 全局代理检测的单账号结果行 */
+    private static final class ProxyCheckRow {
+        final String name;
+        final ProxyChecker.Result home;
+        final ProxyChecker.Result outside;
+        /** ProxyResolver.SOURCE_*：当前按模式与检测结果会用哪个地址 */
+        final String effectiveSource;
+
+        ProxyCheckRow(String name, ProxyChecker.Result home, ProxyChecker.Result outside,
+                      String effectiveSource) {
+            this.name = name;
+            this.home = home;
+            this.outside = outside;
+            this.effectiveSource = effectiveSource;
+        }
+    }
     private View updateBadgeDot;
     private TextView updateVersionSub;
     private final TaskBoardStore taskBoard = new TaskBoardStore();
@@ -302,7 +328,14 @@ public class MainActivity extends AppCompatActivity {
     /** 全屏（侧栏隐藏）态下抽屉被左缘手势临时浮现中：关闭后自动回到隐藏态，不改持久化标记 */
     private boolean drawerPeek;
     private float edgeStartX;
+    private float edgeStartY;
     private long edgeDownAt;
+    /** 左缘手势方向已判定（横向=唤侧栏，纵向=转交 WebView 滚动） */
+    private boolean edgeGestureDecided;
+    /** 本次左缘手势已判定为纵向滚动，事件流正整段转发给当前 WebView */
+    private boolean edgeForwarding;
+    /** 转发模式下补发给 WebView 的按下事件副本（转发或手势结束时回收） */
+    private MotionEvent edgeDownEvent;
     private float fabDownRawX;
     private float fabDownRawY;
     private float fabStartTransX;
@@ -591,17 +624,72 @@ public class MainActivity extends AppCompatActivity {
         });
 
         edgeSwipe.setOnTouchListener((v, event) -> {
+            // 左缘条只认「横向划入 / 轻点」唤侧栏；纵向滑动是页面滚动，必须整段还给
+            // WebView——否则从屏幕左缘起手的滚动会被本条无条件吞掉（部分机型触摸
+            // slop 小、手势方向判定更敏感，表现为页面/sheet 列表滚不动）。
+            final int touchSlop = ViewConfiguration.get(v.getContext()).getScaledTouchSlop();
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     edgeStartX = event.getX();
+                    edgeStartY = event.getY();
                     edgeDownAt = SystemClock.uptimeMillis();
+                    edgeGestureDecided = false;
+                    edgeForwarding = false;
+                    if (edgeDownEvent != null) edgeDownEvent.recycle();
+                    edgeDownEvent = MotionEvent.obtain(event);
                     return true;
+                case MotionEvent.ACTION_MOVE: {
+                    if (edgeForwarding) {
+                        forwardEdgeEventToWebView(event);
+                        return true;
+                    }
+                    if (!edgeGestureDecided) {
+                        float mdx = event.getX() - edgeStartX;
+                        float mdy = event.getY() - edgeStartY;
+                        if (Math.abs(mdy) > touchSlop && Math.abs(mdy) > Math.abs(mdx)) {
+                            // 纵向优先：判定为页面滚动，补发 DOWN 后整段转发给 WebView
+                            edgeGestureDecided = true;
+                            edgeForwarding = true;
+                            if (edgeDownEvent != null) {
+                                forwardEdgeEventToWebView(edgeDownEvent);
+                            }
+                            forwardEdgeEventToWebView(event);
+                        } else if (Math.abs(mdx) > touchSlop && Math.abs(mdx) > Math.abs(mdy)) {
+                            edgeGestureDecided = true; // 横向：本条自己处理，等 UP 判定
+                        }
+                    }
+                    return true;
+                }
                 case MotionEvent.ACTION_UP: {
+                    if (edgeForwarding) {
+                        forwardEdgeEventToWebView(event);
+                        edgeForwarding = false;
+                        if (edgeDownEvent != null) {
+                            edgeDownEvent.recycle();
+                            edgeDownEvent = null;
+                        }
+                        return true;
+                    }
+                    if (edgeDownEvent != null) {
+                        edgeDownEvent.recycle();
+                        edgeDownEvent = null;
+                    }
                     float dx = event.getX() - edgeStartX;
                     boolean swipeIn = dx > dp(24);
                     boolean tap = Math.abs(dx) < dp(8)
                             && (SystemClock.uptimeMillis() - edgeDownAt) < 500;
                     if (swipeIn || tap) peekSidebar();
+                    return true;
+                }
+                case MotionEvent.ACTION_CANCEL: {
+                    if (edgeForwarding) {
+                        forwardEdgeEventToWebView(event);
+                        edgeForwarding = false;
+                    }
+                    if (edgeDownEvent != null) {
+                        edgeDownEvent.recycle();
+                        edgeDownEvent = null;
+                    }
                     return true;
                 }
                 default:
@@ -1039,6 +1127,16 @@ public class MainActivity extends AppCompatActivity {
             if (syncStatusView == gsSyncStatus) syncStatusView = null;
         });
 
+        // 全局代理检测（结果只存内存，重开弹窗按上次结果重绘）
+        proxyCheckSubView = content.findViewById(R.id.gsProxyCheckSub);
+        proxyCheckBtnView = content.findViewById(R.id.gsBtnProxyCheck);
+        proxyCheckSummaryView = content.findViewById(R.id.gsProxyCheckSummary);
+        proxyCheckResultsView = content.findViewById(R.id.gsProxyCheckResults);
+        renderProxyCheckCard();
+        if (proxyCheckBtnView != null) {
+            proxyCheckBtnView.setOnClickListener(v -> startProxyCheck());
+        }
+
         // 同步下载目录
         String treeUri = store.getDownloadTreeUri();
         boolean hasCustomDir = treeUri != null && !treeUri.isEmpty();
@@ -1297,9 +1395,196 @@ public class MainActivity extends AppCompatActivity {
         if (err != null && !err.isEmpty()) return getString(R.string.gs_sync_status_error, err);
         long at = store.getSyncLastAt();
         if (at <= 0) return getString(R.string.gs_sync_status_never);
-        return getString(R.string.gs_sync_status_ok,
+        String text = getString(R.string.gs_sync_status_ok,
                 new java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
                         .format(new java.util.Date(at)));
+        String note = store.getSyncLastNote();
+        if (note != null && !note.isEmpty()) text += " · " + note;
+        return text;
+    }
+
+    // ---------- 全局代理检测 ----------
+
+    /** 开始一轮检测：全部账号 × 家里/外面地址，5 路并发；未配置的地址直接记未配置不发请求 */
+    private void startProxyCheck() {
+        if (!proxyCheckRunning.compareAndSet(false, true)) return;
+        final List<Account> accounts = new ArrayList<>(store.all());
+        int total = 0;
+        for (Account a : accounts) {
+            if (!a.proxyHome.trim().isEmpty()) total++;
+            if (!a.proxyOutside.trim().isEmpty()) total++;
+        }
+        final int totalChecks = total;
+        if (proxyCheckBtnView != null) {
+            proxyCheckBtnView.setEnabled(false);
+            proxyCheckBtnView.setAlpha(0.5f);
+            proxyCheckBtnView.setText(getString(R.string.gs_proxy_check_running, 0, totalChecks));
+        }
+        if (totalChecks == 0) {
+            finishProxyCheck(accounts, new HashMap<>(), new HashMap<>());
+            return;
+        }
+        final java.util.concurrent.atomic.AtomicInteger doneCount =
+                new java.util.concurrent.atomic.AtomicInteger();
+        final Map<Long, ProxyChecker.Result> homeResults = new ConcurrentHashMap<>();
+        final Map<Long, ProxyChecker.Result> outsideResults = new ConcurrentHashMap<>();
+        ExecutorService pool = new ThreadPoolExecutor(5, 5, 0L, TimeUnit.MILLISECONDS,
+                new LinkedBlockingQueue<>());
+        for (final Account a : accounts) {
+            if (!a.proxyHome.trim().isEmpty()) {
+                pool.execute(() -> {
+                    homeResults.put(a.id, ProxyChecker.check(a.proxyHome));
+                    onProxyCheckProgress(doneCount.incrementAndGet(), totalChecks,
+                            accounts, homeResults, outsideResults);
+                });
+            }
+            if (!a.proxyOutside.trim().isEmpty()) {
+                pool.execute(() -> {
+                    outsideResults.put(a.id, ProxyChecker.check(a.proxyOutside));
+                    onProxyCheckProgress(doneCount.incrementAndGet(), totalChecks,
+                            accounts, homeResults, outsideResults);
+                });
+            }
+        }
+        pool.shutdown();
+    }
+
+    private void onProxyCheckProgress(int done, int total, List<Account> accounts,
+                                      Map<Long, ProxyChecker.Result> homeResults,
+                                      Map<Long, ProxyChecker.Result> outsideResults) {
+        if (done < total) {
+            runOnUiThread(() -> {
+                if (proxyCheckBtnView != null) {
+                    proxyCheckBtnView.setText(
+                            getString(R.string.gs_proxy_check_running, done, total));
+                }
+            });
+        } else {
+            runOnUiThread(() -> finishProxyCheck(accounts, homeResults, outsideResults));
+        }
+    }
+
+    /** 主线程：汇总一轮结果存内存并重绘卡片（生效地址按模式 + 家里实测结果走 ProxyResolver） */
+    private void finishProxyCheck(List<Account> accounts,
+                                  Map<Long, ProxyChecker.Result> homeResults,
+                                  Map<Long, ProxyChecker.Result> outsideResults) {
+        proxyCheckRunning.set(false);
+        List<ProxyCheckRow> rows = new ArrayList<>();
+        for (Account a : accounts) {
+            ProxyChecker.Result home = a.proxyHome.trim().isEmpty()
+                    ? ProxyChecker.Result.notConfigured()
+                    : homeResults.getOrDefault(a.id, ProxyChecker.Result.notConfigured());
+            ProxyChecker.Result outside = a.proxyOutside.trim().isEmpty()
+                    ? ProxyChecker.Result.notConfigured()
+                    : outsideResults.getOrDefault(a.id, ProxyChecker.Result.notConfigured());
+            rows.add(new ProxyCheckRow(a.name, home, outside,
+                    ProxyChecker.effectiveSource(a, home)));
+        }
+        lastProxyCheckRows = rows;
+        lastProxyCheckAt = System.currentTimeMillis();
+        renderProxyCheckCard();
+    }
+
+    /** 按当前状态重绘检测卡片：上次检测时间、按钮态、汇总行与逐账号结果（弹窗重开时也走这里） */
+    private void renderProxyCheckCard() {
+        if (proxyCheckSubView != null) {
+            proxyCheckSubView.setText(lastProxyCheckAt > 0
+                    ? getString(R.string.gs_proxy_check_sub_at,
+                    new java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+                            .format(new java.util.Date(lastProxyCheckAt)))
+                    : getString(R.string.gs_proxy_check_sub_never));
+        }
+        if (proxyCheckBtnView != null && !proxyCheckRunning.get()) {
+            proxyCheckBtnView.setEnabled(true);
+            proxyCheckBtnView.setAlpha(1f);
+            proxyCheckBtnView.setText(R.string.gs_proxy_check_start);
+        }
+        if (proxyCheckSummaryView == null || proxyCheckResultsView == null) return;
+        if (lastProxyCheckRows == null) {
+            proxyCheckSummaryView.setVisibility(View.GONE);
+            proxyCheckResultsView.removeAllViews();
+            return;
+        }
+        int ok = 0;
+        int total = 0;
+        for (ProxyCheckRow row : lastProxyCheckRows) {
+            for (ProxyChecker.Result r : new ProxyChecker.Result[]{row.home, row.outside}) {
+                if (r.status != ProxyChecker.Status.NOT_CONFIGURED) {
+                    total++;
+                    if (r.status == ProxyChecker.Status.OK) ok++;
+                }
+            }
+        }
+        proxyCheckSummaryView.setText(getString(R.string.gs_proxy_check_summary, ok, total));
+        proxyCheckSummaryView.setVisibility(View.VISIBLE);
+        proxyCheckResultsView.removeAllViews();
+        Context rowCtx = themedContext();
+        for (ProxyCheckRow row : lastProxyCheckRows) {
+            TextView tv = new TextView(rowCtx);
+            tv.setText(proxyCheckRowText(row));
+            tv.setTextColor(ContextCompat.getColor(rowCtx, R.color.text_primary));
+            tv.setTextSize(11.5f);
+            tv.setPadding(0, dp(2), 0, dp(2));
+            proxyCheckResultsView.addView(tv);
+        }
+    }
+
+    private CharSequence proxyCheckRowText(ProxyCheckRow row) {
+        String eff = ProxyResolver.SOURCE_HOME.equals(row.effectiveSource)
+                ? getString(R.string.gs_proxy_check_home)
+                : ProxyResolver.SOURCE_OUTSIDE.equals(row.effectiveSource)
+                ? getString(R.string.gs_proxy_check_outside)
+                : getString(R.string.gs_proxy_check_none);
+        String text = row.name
+                + " | " + getString(R.string.gs_proxy_check_home) + ": " + proxyResultText(row.home)
+                + " | " + getString(R.string.gs_proxy_check_outside) + ": " + proxyResultText(row.outside)
+                + " | " + getString(R.string.gs_proxy_check_effective) + ": " + eff;
+        SpannableString ss = new SpannableString(text);
+        Context ctx = themedContext();
+        int green = ContextCompat.getColor(ctx, R.color.green);
+        int red = ContextCompat.getColor(ctx, R.color.del_btn_bg);
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '✓' || c == '✗') {
+                ss.setSpan(new ForegroundColorSpan(c == '✓' ? green : red), i, i + 1,
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        }
+        return ss;
+    }
+
+    private String proxyResultText(ProxyChecker.Result r) {
+        if (r == null || r.status == ProxyChecker.Status.NOT_CONFIGURED) {
+            return getString(R.string.gs_proxy_check_not_set);
+        }
+        if (r.status == ProxyChecker.Status.OK) {
+            StringBuilder sb = new StringBuilder("✓ ").append(r.latencyMs).append("ms");
+            if (!r.ip.isEmpty()) sb.append(" · ").append(r.ip);
+            if (!r.loc.isEmpty()) sb.append(" · ").append(r.loc);
+            return sb.toString();
+        }
+        return "✗ " + proxyFailText(r);
+    }
+
+    private String proxyFailText(ProxyChecker.Result r) {
+        switch (r.reason) {
+            case TIMEOUT:
+                return getString(R.string.gs_proxy_fail_timeout);
+            case REFUSED:
+                return getString(R.string.gs_proxy_fail_refused);
+            case AUTH:
+                return getString(R.string.gs_proxy_fail_auth);
+            case DNS:
+                return getString(R.string.gs_proxy_fail_dns);
+            case TLS:
+                return getString(R.string.gs_proxy_fail_tls);
+            case HTTP:
+                return getString(R.string.gs_proxy_fail_http, r.httpCode);
+            case UNSUPPORTED:
+                return getString(R.string.gs_proxy_fail_unsupported);
+            default:
+                return getString(R.string.gs_proxy_fail_network);
+        }
     }
 
     /** 在 webContainer 最底层铺背景图层（图 + 主题色遮罩），WebView 后续 addView 都在其上 */
@@ -1705,6 +1990,24 @@ public class MainActivity extends AppCompatActivity {
      * 选号、点遮罩或按返回关掉抽屉后，由 DrawerListener 重新锁定，侧栏自动再隐藏；
      * 想常驻显示时，点浮现抽屉头部的「>」（即 btnCollapse，此时语义为固定侧栏）。
      */
+    /**
+     * 把左缘条截获的手势事件按屏幕坐标偏移转交给当前 WebView。
+     * 左缘条与 WebView 在根布局中的位置不同，转发前按两者屏幕坐标差校正，
+     * 让 WebView 收到的事件流与手指直接落在页面上无异（按下时间戳由 obtain 保留）。
+     */
+    private void forwardEdgeEventToWebView(MotionEvent src) {
+        WebView wv = currentWebView;
+        if (wv == null || edgeSwipe == null) return;
+        MotionEvent copy = MotionEvent.obtain(src);
+        int[] stripLoc = new int[2];
+        int[] wvLoc = new int[2];
+        edgeSwipe.getLocationOnScreen(stripLoc);
+        wv.getLocationOnScreen(wvLoc);
+        copy.offsetLocation(stripLoc[0] - wvLoc[0], stripLoc[1] - wvLoc[1]);
+        wv.dispatchTouchEvent(copy);
+        copy.recycle();
+    }
+
     private void peekSidebar() {
         if (!fullscreen || drawerPeek) return;
         drawerPeek = true;
