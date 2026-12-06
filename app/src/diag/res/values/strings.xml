@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 仅 diag 变体：覆盖应用显示名，与正式版在桌面上可区分。其余资源与正式版完全一致。 -->
+<resources>
+    <string name="app_name">Muse启动器·诊断</string>
+</resources>

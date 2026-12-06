@@ -13,6 +13,8 @@ android {
         versionCode 20
         versionName "1.5.13-pmo1"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        // 诊断打点总开关：仅 diag 变体为 true，其余构建一律 false（正式版零行为变化）
+        buildConfigField "boolean", "DIAG", "false"
     }
 
     testBuildType project.findProperty('testBuildType') ?: 'debug'
@@ -40,6 +42,15 @@ android {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            signingConfig System.getenv("ANDROID_KEYSTORE_PATH") ? signingConfigs.release : signingConfigs.debug
+        }
+        // 诊断变体：与正式版并存安装（applicationId 加 .debug 后缀），只经 diag-* tag 的
+        // CI 构建。签名与 release 同一套环境变量注入方式；不开混淆，方便对着日志查问题。
+        // 显示名由 src/diag 源集的 strings 覆盖为「Muse启动器·诊断」。
+        diag {
+            applicationIdSuffix ".debug"
+            versionNameSuffix "-debug1"
+            buildConfigField "boolean", "DIAG", "true"
             signingConfig System.getenv("ANDROID_KEYSTORE_PATH") ? signingConfigs.release : signingConfigs.debug
         }
     }

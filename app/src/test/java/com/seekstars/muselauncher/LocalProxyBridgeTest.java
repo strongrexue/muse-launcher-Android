@@ -511,4 +511,21 @@ public class LocalProxyBridgeTest {
         }
         assertEquals("user:pass", new String(seenAuth.get(), StandardCharsets.UTF_8));
     }
+
+    // ---------- Upstream.describe（脱敏摘要，诊断日志专用） ----------
+
+    @Test
+    public void upstreamDescribe_redactsCredentials() {
+        LocalProxyBridge.Upstream up = LocalProxyBridge.parseUpstream(
+                "http://muse01:topsecret@129.146.44.145:57881");
+        assertNotNull(up);
+        String d = up.describe();
+        assertEquals("http://129.146.44.145:57881（带认证）", d);
+        assertFalse(d.contains("topsecret"));
+        assertFalse(d.contains("muse01"));
+
+        LocalProxyBridge.Upstream noAuth = LocalProxyBridge.parseUpstream("socks5://10.0.0.1:1080");
+        assertNotNull(noAuth);
+        assertEquals("socks5://10.0.0.1:1080（无认证）", noAuth.describe());
+    }
 }

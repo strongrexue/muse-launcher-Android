@@ -27,6 +27,48 @@ public class ProxyHelper {
     private static LocalProxyBridge bridge;
     private static final Object BRIDGE_GATE = new Object();
 
+    static {
+        if (BuildConfig.DIAG) {
+            // 诊断构建专属：把桥的事件转写进 DiagLog（事件参数已在桥侧脱敏，无账密）
+            LocalProxyBridge.setDiagListener(new LocalProxyBridge.DiagListener() {
+                @Override
+                public void onBridgeStart(String upstreamDescribe, int localPort) {
+                    DiagLog.log("Bridge", "启动: 上游 " + upstreamDescribe
+                            + "，本地端口 " + localPort);
+                }
+
+                @Override
+                public void onBridgeStop(String upstreamDescribe) {
+                    DiagLog.log("Bridge", "停止: 上游 " + upstreamDescribe);
+                }
+
+                @Override
+                public void onConnectTarget(String host, int port) {
+                    DiagLog.log("Bridge", "CONNECT 目标 " + host + ":" + port);
+                }
+
+                @Override
+                public void onUpstreamResult(boolean ok, long elapsedMs, String error) {
+                    DiagLog.log("Bridge", ok
+                            ? "上游连接/握手成功，耗时 " + elapsedMs + "ms"
+                            : "上游连接/握手失败: " + error + "，耗时 " + elapsedMs + "ms");
+                }
+
+                @Override
+                public void onUpstreamStatus(int upstreamStatus, int deliveredStatus) {
+                    DiagLog.log("Bridge", "上游响应码 " + upstreamStatus
+                            + " → 回 WebView " + deliveredStatus);
+                }
+
+                @Override
+                public void onTunnelClosed(String reason, long bytesUp, long bytesDown) {
+                    DiagLog.log("Bridge", "隧道关闭: 原因 " + reason
+                            + "，上行 " + bytesUp + "B，下行 " + bytesDown + "B");
+                }
+            });
+        }
+    }
+
     private ProxyHelper() {
     }
 
@@ -42,17 +84,29 @@ public class ProxyHelper {
         // 改走本地回环桥，WebView 只连 127.0.0.1 的无认证桥端口，桥向上游带凭据建隧道。
         // 无凭据代理与无代理维持原有直连/清除路径，一字不动。
         String rule;
+        String diagUpstreamDescribe = null;
         synchronized (BRIDGE_GATE) {
             LocalProxyBridge.Upstream up = target.isEmpty()
                     ? null : LocalProxyBridge.parseUpstream(target);
             if (up != null && up.hasCredentials() && ensureBridgeLocked(up)) {
                 rule = "http://127.0.0.1:" + bridge.port();
+                diagUpstreamDescribe = up.describe();
             } else {
                 stopBridgeLocked();
                 rule = target;
             }
         }
         if (rule.equals(lastApplied)) return;
+        if (BuildConfig.DIAG) {
+            // 记录本次实际下发的规则类型（脱敏摘要，无账密）
+            if (rule.isEmpty()) {
+                DiagLog.log("Proxy", "下发规则: 直连（清除代理覆盖）");
+            } else if (diagUpstreamDescribe != null) {
+                DiagLog.log("Proxy", "下发规则: 本地桥 " + rule + " → 上游 " + diagUpstreamDescribe);
+            } else {
+                DiagLog.log("Proxy", "下发规则: 无认证代理直连 " + ProxyChecker.describe(rule));
+            }
+        }
         try {
             if (controller == null) controller = ProxyController.getInstance();
             if (rule.isEmpty()) {

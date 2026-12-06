@@ -1,15 +1,19 @@
 package com.seekstars.muselauncher;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.Authenticator;
 import java.net.ConnectException;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.PasswordAuthentication;
 import java.net.Proxy;
+import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLDecoder;
@@ -162,6 +166,26 @@ public final class ProxyChecker {
         }
     }
 
+    /**
+     * 代理地址的脱敏摘要：只含 scheme、host、port 与「带认证:是/否」，
+     * 绝不包含账号/密码。诊断日志与诊断页统一走这里拼摘要。
+     */
+    public static String describe(String rawProxy) {
+        if (rawProxy == null || rawProxy.trim().isEmpty()) return "（未配置）";
+        Spec spec = parseSpec(rawProxy);
+        if (spec == null) return "（无法解析）";
+        String scheme;
+        if (spec.type == Proxy.Type.SOCKS) {
+            String lower = normalize(rawProxy.trim()).toLowerCase(Locale.ROOT);
+            scheme = lower.startsWith("socks4") ? "socks4"
+                    : lower.startsWith("socks://") ? "socks" : "socks5";
+        } else {
+            scheme = "http";
+        }
+        return scheme + "://" + spec.host + ":" + spec.port
+                + (spec.user != null && !spec.user.isEmpty() ? "（带认证）" : "（无认证）");
+    }
+
     /** 解析 cloudflare trace 响应体，返回 [ip, loc]，缺失字段为 "" */
     static String[] parseTrace(String body) {
         String ip = "";
@@ -196,6 +220,17 @@ public final class ProxyChecker {
 
     /** 检测一个代理地址（阻塞调用，请在后台线程执行）。地址为空返回 NOT_CONFIGURED。 */
     public static Result check(String rawProxy) {
+        if (BuildConfig.DIAG) {
+            DiagLog.log("ProxyCheck", "开始检测 " + describe(rawProxy));
+        }
+        Result result = checkInternal(rawProxy);
+        if (BuildConfig.DIAG) {
+            DiagLog.log("ProxyCheck", "结论: " + resultSummary(result));
+        }
+        return result;
+    }
+
+    private static Result checkInternal(String rawProxy) {
         if (rawProxy == null || rawProxy.trim().isEmpty()) return Result.notConfigured();
         Spec spec = parseSpec(rawProxy);
         if (spec == null) return Result.fail(FailReason.UNSUPPORTED, 0);
@@ -203,10 +238,35 @@ public final class ProxyChecker {
         // HTTP 账密走 ThreadLocal 凭据（见 attempt），天然线程隔离、可完全并行。
         if (spec.user != null && spec.type == Proxy.Type.SOCKS) {
             synchronized (SOCKS_AUTH_LOCK) {
-                return checkWithSpec(spec);
+                return checkWithSpec(rawProxy, spec);
             }
         }
-        return checkWithSpec(spec);
+        return checkWithSpec(rawProxy, spec);
+    }
+
+    /** 检测结论的一行摘要（诊断日志用；只含状态/延迟/出口信息，无敏感字段） */
+    private static String resultSummary(Result r) {
+        switch (r.status) {
+            case OK:
+                return "可用，延迟 " + r.latencyMs + "ms"
+                        + (r.ip.isEmpty() ? "" : "，出口IP " + r.ip)
+                        + (r.loc.isEmpty() ? "" : "，地区 " + r.loc);
+            case FAIL:
+                return "不可用，原因 " + r.reason
+                        + (r.httpCode > 0 ? "，HTTP " + r.httpCode : "");
+            default:
+                return "未配置";
+        }
+    }
+
+    /** 异常的单行描述：类名 + 消息（网络异常消息不含凭据，可安全入诊断日志） */
+    private static String errString(Throwable e) {
+        String msg = e.getMessage();
+        return e.getClass().getSimpleName() + (msg == null || msg.isEmpty() ? "" : ": " + msg);
+    }
+
+    private static long elapsedMs(long startNanos) {
+        return (System.nanoTime() - startNanos) / 1_000_000L;
     }
 
     private static final Object SOCKS_AUTH_LOCK = new Object();
@@ -232,7 +292,12 @@ public final class ProxyChecker {
         }
     };
 
-    private static Result checkWithSpec(Spec spec) {
+    private static Result checkWithSpec(String rawProxy, Spec spec) {
+        // 诊断构建专属：先用原始 socket 把握手拆步走一遍，定位卡在哪一步。
+        // HttpURLConnection 的内部握手在 JDK 里不可见，只能这样复现；正式版不跑探针。
+        if (BuildConfig.DIAG) {
+            diagProbe(rawProxy, spec);
+        }
         // ---- 首选：cloudflare trace（拿出口 IP / 地区） ----
         Attempt trace = attempt(spec, TRACE_URL, true);
         if (trace.httpCode == HttpURLConnection.HTTP_PROXY_AUTH) {
@@ -256,6 +321,156 @@ public final class ProxyChecker {
         if (fb.error != null) return Result.fail(classify(fb.error), 0);
         if (trace.httpCode > 0) return Result.fail(FailReason.HTTP, trace.httpCode);
         return Result.fail(FailReason.NETWORK, 0);
+    }
+
+    // ---------- 诊断探针（仅 BuildConfig.DIAG 构建执行） ----------
+
+    /**
+     * 原始 socket 拆步探针：DNS → TCP connect → 按 scheme 握手（http 走 CONNECT、
+     * socks 走问候/认证/连接），每一步的耗时与失败点都写进 DiagLog。
+     * 握手构造复用 LocalProxyBridge 的纯协议函数，与桥的真实行为保持一致。
+     * 探针只负责定位，不影响正式检测的结论（其后 attempt 的验证请求照常跑）。
+     */
+    private static void diagProbe(String rawProxy, Spec spec) {
+        final String tag = "ProxyCheck";
+        long totalStart = System.nanoTime();
+        InetAddress addr;
+        try {
+            long t0 = System.nanoTime();
+            addr = InetAddress.getByName(spec.host);
+            DiagLog.log(tag, "DNS 解析 " + spec.host + " → " + addr.getHostAddress()
+                    + "，耗时 " + elapsedMs(t0) + "ms");
+        } catch (Exception e) {
+            DiagLog.log(tag, "DNS 解析失败 " + spec.host + " → " + errString(e));
+            return;
+        }
+        LocalProxyBridge.Upstream up = LocalProxyBridge.parseUpstream(rawProxy);
+        Socket socket = new Socket();
+        try {
+            long t0 = System.nanoTime();
+            socket.connect(new InetSocketAddress(addr, spec.port), TIMEOUT_MS);
+            DiagLog.log(tag, "TCP 连接 " + addr.getHostAddress() + ":" + spec.port
+                    + " 成功，耗时 " + elapsedMs(t0) + "ms");
+            socket.setSoTimeout(TIMEOUT_MS);
+            socket.setTcpNoDelay(true);
+            if (spec.type == Proxy.Type.HTTP) {
+                diagProbeHttpConnect(tag, socket, up);
+            } else if (spec.type == Proxy.Type.SOCKS) {
+                diagProbeSocks(tag, socket, up, spec);
+            }
+            DiagLog.log(tag, "探针结束，总耗时 " + elapsedMs(totalStart) + "ms");
+        } catch (Exception e) {
+            DiagLog.log(tag, "探针中断 → " + errString(e)
+                    + "，总耗时 " + elapsedMs(totalStart) + "ms");
+        } finally {
+            try {
+                socket.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** http 上游：发 CONNECT muse.ai:443，记录响应状态行/码 */
+    private static void diagProbeHttpConnect(String tag, Socket socket,
+                                             LocalProxyBridge.Upstream up) throws Exception {
+        if (up == null) {
+            DiagLog.log(tag, "CONNECT 探针跳过（地址无法解析为桥上游）");
+            return;
+        }
+        InputStream in = new BufferedInputStream(socket.getInputStream());
+        OutputStream out = socket.getOutputStream();
+        long t0 = System.nanoTime();
+        out.write(LocalProxyBridge.buildConnectRequest("muse.ai:443", up));
+        out.flush();
+        DiagLog.log(tag, "CONNECT muse.ai:443 已发出（Proxy-Authorization: "
+                + (up.hasCredentials() ? "有" : "无") + "）");
+        byte[] hb = LocalProxyBridge.readHeadBytes(in);
+        if (hb == null) {
+            DiagLog.log(tag, "CONNECT 响应: 上游直接关闭连接，耗时 " + elapsedMs(t0) + "ms");
+            return;
+        }
+        LocalProxyBridge.Head head = LocalProxyBridge.parseHead(hb);
+        int status = LocalProxyBridge.statusCodeOf(head.startLine);
+        DiagLog.log(tag, "CONNECT 响应状态行: " + head.startLine
+                + "，耗时 " + elapsedMs(t0) + "ms");
+        if (status >= 200 && status < 300) {
+            DiagLog.log(tag, "隧道建立成功（CONNECT " + status + "）");
+        } else {
+            DiagLog.log(tag, "隧道未建立（CONNECT " + status + "）");
+        }
+    }
+
+    /** socks 上游：问候 → （账密认证） → CONNECT，逐步记录回复 */
+    private static void diagProbeSocks(String tag, Socket socket,
+                                       LocalProxyBridge.Upstream up, Spec spec) throws Exception {
+        InputStream in = new BufferedInputStream(socket.getInputStream());
+        OutputStream out = socket.getOutputStream();
+        boolean offerAuth = up != null ? up.hasCredentials()
+                : (spec.user != null && !spec.user.isEmpty());
+        byte[] greeting = up != null ? LocalProxyBridge.socksGreeting(up)
+                : (offerAuth ? new byte[]{5, 2, 0, 2} : new byte[]{5, 1, 0});
+        long t0 = System.nanoTime();
+        out.write(greeting);
+        out.flush();
+        DiagLog.log(tag, "SOCKS 问候已发出（提供方法: 无认证" + (offerAuth ? " + 账密" : "") + "）");
+        byte[] resp = readFully(in, 2);
+        if (resp[0] != 5) {
+            DiagLog.log(tag, "问候回复异常: 首字节=" + (resp[0] & 0xFF) + "（应为 5）");
+            return;
+        }
+        int method = resp[1] & 0xFF;
+        DiagLog.log(tag, "问候回复: 方法=" + method + methodName(method)
+                + "，耗时 " + elapsedMs(t0) + "ms");
+        if (method == 2) {
+            if (spec.user == null || spec.user.isEmpty()) {
+                DiagLog.log(tag, "上游要求账密认证，但本地未配置账密，探针止步");
+                return;
+            }
+            long t1 = System.nanoTime();
+            out.write(LocalProxyBridge.socksUserPassAuth(spec.user, spec.pass));
+            out.flush();
+            DiagLog.log(tag, "SOCKS 账密认证已发出");
+            byte[] authResp = readFully(in, 2);
+            DiagLog.log(tag, "认证回复: 状态=" + (authResp[1] & 0xFF)
+                    + (authResp[1] == 0 ? "（成功）" : "（失败）")
+                    + "，耗时 " + elapsedMs(t1) + "ms");
+            if (authResp[1] != 0) return;
+        } else if (method != 0) {
+            DiagLog.log(tag, "上游不接受问候方法，探针止步");
+            return;
+        }
+        long t2 = System.nanoTime();
+        out.write(LocalProxyBridge.socksConnectRequest("muse.ai", 443));
+        out.flush();
+        DiagLog.log(tag, "SOCKS CONNECT muse.ai:443 已发出");
+        byte[] reply = readFully(in, 4);
+        int rep = reply[1] & 0xFF;
+        DiagLog.log(tag, "CONNECT 回复: REP=" + rep + (rep == 0 ? "（成功，隧道建立）" : "（失败）")
+                + "，耗时 " + elapsedMs(t2) + "ms");
+    }
+
+    private static String methodName(int method) {
+        switch (method) {
+            case 0:
+                return "（无认证）";
+            case 2:
+                return "（账密认证）";
+            case 255:
+                return "（无可接受方法）";
+            default:
+                return "";
+        }
+    }
+
+    private static byte[] readFully(InputStream in, int n) throws IOException {
+        byte[] out = new byte[n];
+        int off = 0;
+        while (off < n) {
+            int read = in.read(out, off, n - off);
+            if (read == -1) throw new IOException("上游提前关闭连接");
+            off += read;
+        }
+        return out;
     }
 
     private static final class Attempt {
@@ -315,6 +530,16 @@ public final class ProxyChecker {
                     System.clearProperty("java.net.socks.username");
                     System.clearProperty("java.net.socks.password");
                 }
+            }
+        }
+        if (BuildConfig.DIAG) {
+            // 隧道内的验证请求结果（trace 与 muse.ai 兜底各一行）
+            if (a.error != null) {
+                DiagLog.log("ProxyCheck", "验证请求 " + urlStr + " → " + errString(a.error)
+                        + "，耗时 " + elapsedMs(start) + "ms");
+            } else {
+                DiagLog.log("ProxyCheck", "验证请求 " + urlStr + " → HTTP " + a.httpCode
+                        + "，耗时 " + elapsedMs(start) + "ms");
             }
         }
         return a;

@@ -1,6 +1,7 @@
 package com.seekstars.muselauncher;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 
 import org.junit.Test;
@@ -142,6 +143,24 @@ public class ProxyCheckerTest {
         Account none = account(ProxyResolver.MODE_AUTO, "", "");
         assertEquals(ProxyResolver.SOURCE_NONE,
                 ProxyChecker.effectiveSource(none, ProxyChecker.Result.notConfigured()));
+    }
+
+    // ---------- describe（脱敏摘要，诊断日志专用） ----------
+
+    @Test
+    public void describe_redactsCredentials() {
+        String d = ProxyChecker.describe("http://user:secretpass@129.146.44.145:57881");
+        assertEquals("http://129.146.44.145:57881（带认证）", d);
+        assertFalse(d.contains("secretpass"));
+        assertFalse(d.contains("user"));
+    }
+
+    @Test
+    public void describe_noAuthAndEmpty() {
+        assertEquals("socks5://10.0.0.1:1080（无认证）",
+                ProxyChecker.describe("socks5://10.0.0.1:1080"));
+        assertEquals("（未配置）", ProxyChecker.describe(""));
+        assertEquals("（未配置）", ProxyChecker.describe(null));
     }
 
     @Test

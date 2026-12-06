@@ -926,6 +926,20 @@ public class MainActivity extends AppCompatActivity {
         TextView gsBtnCheckUpdate = content.findViewById(R.id.gsBtnCheckUpdate);
         TextView gsBtnClose = content.findViewById(R.id.gsBtnClose);
 
+        if (BuildConfig.DIAG) {
+            // 诊断版专属入口：正式版 BuildConfig.DIAG=false，整段不执行、界面无此按钮
+            ViewGroup gsRoot = content.findViewById(R.id.globalSettingsRoot);
+            if (gsRoot != null) {
+                Button gsBtnDiag = new Button(tc);
+                gsBtnDiag.setText("代理诊断（诊断版）");
+                gsBtnDiag.setOnClickListener(v -> {
+                    dialog.dismiss();
+                    startActivity(new Intent(this, DiagActivity.class));
+                });
+                gsRoot.addView(gsBtnDiag);
+            }
+        }
+
         // 同步主题文案
         if (gsThemeSub != null) {
             gsThemeSub.setText(darkTheme ? R.string.gs_theme_sub_dark : R.string.gs_theme_sub_light);

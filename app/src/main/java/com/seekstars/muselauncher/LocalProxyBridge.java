@@ -21,6 +21,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
@@ -77,6 +78,28 @@ public final class LocalProxyBridge {
             return user != null && !user.isEmpty();
         }
 
+        /**
+         * 脱敏摘要：scheme://host:port + 是否带认证，绝不包含账号/密码。
+         * 诊断日志专用。本类刻意不重写 toString（默认实现不含任何字段值，同样安全）。
+         */
+        public String describe() {
+            String scheme;
+            switch (kind) {
+                case HTTPS:
+                    scheme = "https";
+                    break;
+                case SOCKS5:
+                    scheme = "socks5";
+                    break;
+                case HTTP:
+                default:
+                    scheme = "http";
+                    break;
+            }
+            return scheme + "://" + host + ":" + port
+                    + (hasCredentials() ? "（带认证）" : "（无认证）");
+        }
+
         @Override
         public boolean equals(Object o) {
             if (this == o) return true;
@@ -108,6 +131,64 @@ public final class LocalProxyBridge {
             super(message);
             this.status = status;
         }
+    }
+
+    // ---------- 诊断监听（可选钩子，默认 null = 零开销、零行为变化） ----------
+
+    /**
+     * 诊断事件监听。默认不安装（null），桥保持「不打任何日志」的原口径；
+     * 仅诊断构建由 ProxyHelper 安装，把事件转写进 DiagLog。
+     *
+     * 红线：所有回调参数都按构造脱敏——上游一律以 {@link Upstream#describe()}
+     * 摘要（scheme/host/port/是否带认证）出现，异常只给类名+消息（本类与系统
+     * socket 的异常消息均不含凭据），绝不传递账号/密码。
+     */
+    public interface DiagListener {
+        /** 桥启动成功：上游摘要 + 本地监听端口 */
+        void onBridgeStart(String upstreamDescribe, int localPort);
+
+        /** 桥停止：上游摘要 */
+        void onBridgeStop(String upstreamDescribe);
+
+        /** 收到一个 CONNECT 目标（host:port） */
+        void onConnectTarget(String host, int port);
+
+        /** 一次上游连接/握手的结果：成功与否、耗时、失败时异常描述 */
+        void onUpstreamResult(boolean ok, long elapsedMs, String error);
+
+        /**
+         * 上游响应码与最终回给 WebView 的状态码：如上游 407 → 回 502 的映射。
+         * socks5 时 upstreamStatus 是其原生回复码（REP/认证状态），deliveredStatus 仍为 502/200。
+         */
+        void onUpstreamStatus(int upstreamStatus, int deliveredStatus);
+
+        /** 隧道关闭：原因 idle/eof/error + 双向字节数（客户端→上游、上游→客户端） */
+        void onTunnelClosed(String reason, long bytesUp, long bytesDown);
+    }
+
+    private static volatile DiagListener diagListener;
+
+    /** 安装/卸下诊断监听（传 null 卸下）。仅诊断构建会安装。 */
+    public static void setDiagListener(DiagListener listener) {
+        diagListener = listener;
+    }
+
+    private static String errString(Throwable e) {
+        String msg = e.getMessage();
+        return e.getClass().getSimpleName() + (msg == null || msg.isEmpty() ? "" : ": " + msg);
+    }
+
+    private void fireUpstreamResult(boolean ok, long startNanos, Throwable error) {
+        DiagListener l = diagListener;
+        if (l == null) return;
+        l.onUpstreamResult(ok, (System.nanoTime() - startNanos) / 1_000_000L,
+                error == null ? null : errString(error));
+    }
+
+    private void fireUpstreamStatus(int upstreamStatus, int deliveredStatus) {
+        DiagListener l = diagListener;
+        if (l == null) return;
+        l.onUpstreamStatus(upstreamStatus, deliveredStatus);
     }
 
     // ---------- 代理解析（复用仓库既有解析语义） ----------
@@ -565,6 +646,8 @@ public final class LocalProxyBridge {
             Thread t = new Thread(this::acceptLoop, "mlp-accept");
             t.setDaemon(true);
             t.start();
+            DiagListener l = diagListener;
+            if (l != null) l.onBridgeStart(upstream.describe(), ss.getLocalPort());
             return true;
         } catch (IOException e) {
             serverSocket = null;
@@ -575,6 +658,7 @@ public final class LocalProxyBridge {
 
     /** 关监听并关闭全部在途连接（客户端与上游一并），线程均为守护线程随之退出。 */
     public synchronized void stop() {
+        boolean wasRunning = running;
         running = false;
         closeQuietly(serverSocket);
         serverSocket = null;
@@ -582,6 +666,10 @@ public final class LocalProxyBridge {
             closeQuietly(s);
         }
         openSockets.clear();
+        if (wasRunning) {
+            DiagListener l = diagListener;
+            if (l != null) l.onBridgeStop(upstream.describe());
+        }
     }
 
     private void acceptLoop() {
@@ -649,9 +737,19 @@ public final class LocalProxyBridge {
             return;
         }
         int destPort = parsePortOrDefault(hp[1], 443);
+        DiagListener listener = diagListener;
+        if (listener != null) listener.onConnectTarget(hp[0], destPort);
         Tunnel tunnel = null;
         try {
-            tunnel = openTunnel(hp[0], destPort, authority);
+            // socks 的结果事件由 openSocksTunnel 内部发（它同时服务普通 HTTP 路径），这里只管 http/https
+            long t0 = System.nanoTime();
+            try {
+                tunnel = openTunnel(hp[0], destPort, authority);
+            } catch (IOException e) {
+                if (upstream.kind != Kind.SOCKS5) fireUpstreamResult(false, t0, e);
+                throw e;
+            }
+            if (upstream.kind != Kind.SOCKS5) fireUpstreamResult(true, t0, null);
             cout.write("HTTP/1.1 200 Connection Established\r\n\r\n"
                     .getBytes(StandardCharsets.ISO_8859_1));
             cout.flush();
@@ -688,7 +786,14 @@ public final class LocalProxyBridge {
                 forwardTarget = dest.originForm;
                 injectAuth = false; // socks 已在握手时认证
             } else {
-                upSocket = openTransport();
+                long t0 = System.nanoTime();
+                try {
+                    upSocket = openTransport();
+                } catch (IOException e) {
+                    fireUpstreamResult(false, t0, e);
+                    throw e;
+                }
+                fireUpstreamResult(true, t0, null);
                 uin = new BufferedInputStream(upSocket.getInputStream(), BUFFER_SIZE);
                 uout = upSocket.getOutputStream();
                 forwardTarget = target; // 上游同为 HTTP 代理：绝对 URI 原样
@@ -746,6 +851,8 @@ public final class LocalProxyBridge {
                 break;
             }
             if (respHead == null) throw new IOException("too many interim responses");
+            fireUpstreamStatus(status,
+                    status == 407 ? clientErrorForUpstreamStatus(status) : status);
             if (status == 407) { // 绝不透传：统一 502
                 if (!wroteToClient) writeError(cout, 502, "Bad Gateway");
                 return false;
@@ -908,8 +1015,10 @@ public final class LocalProxyBridge {
                 int status = statusCodeOf(h.startLine);
                 if (status >= 100 && status < 200 && status != 101) continue;
                 if (status < 200 || status >= 300) {
+                    fireUpstreamStatus(status, clientErrorForUpstreamStatus(status));
                     throw new UpstreamException(status, "upstream CONNECT rejected");
                 }
+                fireUpstreamStatus(status, status);
                 transport.setSoTimeout(IDLE_TIMEOUT_MS);
                 return new Tunnel(transport, in, out);
             }
@@ -921,7 +1030,21 @@ public final class LocalProxyBridge {
         }
     }
 
+    /** socks 隧道：结果事件在这里统一发（CONNECT 与普通 HTTP 两条路径共用本方法） */
     private Tunnel openSocksTunnel(String destHost, int destPort) throws IOException {
+        if (diagListener == null) return openSocksTunnelInner(destHost, destPort);
+        long t0 = System.nanoTime();
+        try {
+            Tunnel t = openSocksTunnelInner(destHost, destPort);
+            fireUpstreamResult(true, t0, null);
+            return t;
+        } catch (IOException e) {
+            fireUpstreamResult(false, t0, e);
+            throw e;
+        }
+    }
+
+    private Tunnel openSocksTunnelInner(String destHost, int destPort) throws IOException {
         Socket raw = new Socket();
         openSockets.add(raw);
         try {
@@ -943,6 +1066,7 @@ public final class LocalProxyBridge {
                 out.flush();
                 byte[] authResp = readExactlyBytes(in, 2);
                 if (authResp[0] != 1 || authResp[1] != 0) {
+                    fireUpstreamStatus(407, clientErrorForUpstreamStatus(407));
                     throw new UpstreamException(407, "socks5 auth failed");
                 }
             } else if (method != 0) {
@@ -953,7 +1077,10 @@ public final class LocalProxyBridge {
             byte[] reply = readExactlyBytes(in, 4);
             if (reply[0] != 5) throw new IOException("bad socks5 reply");
             int rep = reply[1] & 0xFF;
-            if (rep != 0) throw new UpstreamException(rep, "socks5 connect rejected");
+            if (rep != 0) {
+                fireUpstreamStatus(rep, clientErrorForUpstreamStatus(rep));
+                throw new UpstreamException(rep, "socks5 connect rejected");
+            }
             int atyp = reply[3] & 0xFF;
             int addrLen;
             switch (atyp) {
@@ -996,19 +1123,50 @@ public final class LocalProxyBridge {
     private void relayStreams(Socket aSock, InputStream aIn, OutputStream aOut,
                               Socket bSock, InputStream bIn, OutputStream bOut) {
         AtomicLong lastActivity = new AtomicLong(System.currentTimeMillis());
+        DiagListener listener = diagListener;
+        if (listener == null) {
+            // 无诊断监听：与原实现完全一致的裸管道，不计数不开销
+            Thread other = new Thread(() -> {
+                pump(bIn, aOut, lastActivity, null, null);
+                closeQuietly(aSock);
+                closeQuietly(bSock);
+            }, "mlp-pump");
+            other.setDaemon(true);
+            other.start();
+            pump(aIn, bOut, lastActivity, null, null);
+            closeQuietly(aSock);
+            closeQuietly(bSock);
+            return;
+        }
+        // 诊断监听在场：统计双向字节数与关闭原因，收尾时回报一次
+        AtomicLong aToB = new AtomicLong();
+        AtomicLong bToA = new AtomicLong();
+        AtomicReference<String> closeReason = new AtomicReference<>();
         Thread other = new Thread(() -> {
-            pump(bIn, aOut, lastActivity);
+            pump(bIn, aOut, lastActivity, bToA, closeReason);
             closeQuietly(aSock);
             closeQuietly(bSock);
         }, "mlp-pump");
         other.setDaemon(true);
         other.start();
-        pump(aIn, bOut, lastActivity);
+        pump(aIn, bOut, lastActivity, aToB, closeReason);
         closeQuietly(aSock);
         closeQuietly(bSock);
+        try {
+            other.join(2000);
+        } catch (InterruptedException ignored) {
+        }
+        String reason = closeReason.get();
+        listener.onTunnelClosed(reason == null ? "error" : reason, aToB.get(), bToA.get());
     }
 
-    private void pump(InputStream in, OutputStream out, AtomicLong lastActivity) {
+    /**
+     * 单方向泵。byteCounter/closeReason 为 null 时是纯转发（正式路径）；
+     * 诊断时计数并记录本方向的结束原因（先到者为准，发起收尾的一方先写下原因，
+     * 被关 socket 的另一方随后读/写出错不会覆盖）。
+     */
+    private void pump(InputStream in, OutputStream out, AtomicLong lastActivity,
+                      AtomicLong byteCounter, AtomicReference<String> closeReason) {
         byte[] buf = new byte[BUFFER_SIZE];
         try {
             while (true) {
@@ -1019,16 +1177,26 @@ public final class LocalProxyBridge {
                     if (System.currentTimeMillis() - lastActivity.get() < IDLE_TIMEOUT_MS) {
                         continue; // 另一方向还在动，不算空闲
                     }
+                    markReason(closeReason, "idle");
                     return;
                 }
-                if (n == -1) return;
+                if (n == -1) {
+                    markReason(closeReason, "eof");
+                    return;
+                }
                 out.write(buf, 0, n);
                 out.flush();
+                if (byteCounter != null) byteCounter.addAndGet(n);
                 lastActivity.set(System.currentTimeMillis());
             }
         } catch (IOException ignored) {
             // 任一方向断开即收尾（收尾动作在 relayStreams 里关双端 socket）
+            markReason(closeReason, "error");
         }
+    }
+
+    private static void markReason(AtomicReference<String> holder, String reason) {
+        if (holder != null) holder.compareAndSet(null, reason);
     }
 
     private static void closeQuietly(Socket s) {
