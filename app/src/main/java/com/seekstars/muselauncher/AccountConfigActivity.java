@@ -519,6 +519,9 @@ public class AccountConfigActivity extends AppCompatActivity {
             if (!tag.isEmpty()) tags.add(tag.length() > 8 ? tag.substring(0, 8) : tag);
         }
         account.tags = tags;
+        // 同步新鲜度盖章：字段以本次保存为准；背景图换/清时背景时间戳一并推进
+        account.updatedAt = System.currentTimeMillis();
+        if (pendingBgJpeg != null || pendingBgClear) account.bgUpdatedAt = account.updatedAt;
         if (!store.save()) {
             if (pendingPng != null) {
                 if (previousImage != null) AvatarStore.persist(this, account.id, previousImage);

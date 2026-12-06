@@ -1,0 +1,378 @@
+package com.seekstars.muselauncher;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+import org.json.JSONObject;
+import org.junit.Test;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/**
+ * NAS 同步协议测试：MLSYNC1 互通夹具（Windows/Node 侧生成的同一份文件）、
+ * 加解密往返、合并规则、账号编解码的新字段往返。
+ */
+public class NasSyncTest {
+
+    private static final String FIXTURE_PASSWORD = "test-sync-key-1234";
+
+    // ---------- 夹具 ----------
+
+    private static byte[] fixtureBytes(String name) throws Exception {
+        InputStream in = NasSyncTest.class.getResourceAsStream("/" + name);
+        if (in == null) {
+            String[] candidates = {
+                    "app/src/test/resources/" + name,
+                    "src/test/resources/" + name,
+                    "../app/src/test/resources/" + name,
+            };
+            for (String path : candidates) {
+                File f = new File(path);
+                if (f.isFile()) {
+                    in = new FileInputStream(f);
+                    break;
+                }
+            }
+        }
+        assertNotNull("fixture not found: " + name, in);
+        try (InputStream input = in) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = input.read(buf)) != -1) out.write(buf, 0, n);
+            return out.toByteArray();
+        }
+    }
+
+    @Test
+    public void fixture_decryptsToSemanticEqualJson() throws Exception {
+        byte[] bin = fixtureBytes("sync-fixture.bin");
+        String plainText = new String(fixtureBytes("sync-fixture-plain.json"),
+                StandardCharsets.UTF_8);
+        byte[] decrypted = SyncCrypto.decrypt(FIXTURE_PASSWORD, bin);
+        SyncAccount.Doc doc = SyncAccount.docFromJson(
+                new String(decrypted, StandardCharsets.UTF_8));
+        assertNotNull(doc);
+        JSONObject expected = new JSONObject(plainText);
+        assertEquals(expected.getString("deviceId"), doc.deviceId);
+        assertEquals(expected.getLong("updatedAt"), doc.updatedAt);
+        assertEquals(expected.getJSONArray("accounts").length(), doc.accounts.size());
+        for (int i = 0; i < doc.accounts.size(); i++) {
+            JSONObject e = expected.getJSONArray("accounts").getJSONObject(i);
+            SyncAccount a = doc.accounts.get(i);
+            assertEquals(e.getString("id"), a.id);
+            assertEquals(e.getString("name"), a.name);
+            assertEquals(e.getString("tags"), a.tags);
+            assertEquals(e.getString("avatar"), a.avatar);
+            assertEquals(e.getString("proxyHome"), a.proxyHome);
+            assertEquals(e.getString("proxyOutside"), a.proxyOutside);
+            assertEquals(e.getString("proxyMode"), a.proxyMode);
+            assertEquals(e.getBoolean("hasBackground"), a.hasBackground);
+            assertEquals(e.getString("bgSha256"), a.bgSha256);
+            assertEquals(e.getLong("bgUpdatedAt"), a.bgUpdatedAt);
+            assertEquals(e.getString("ck"), a.ck);
+            assertEquals(e.getLong("ckUpdatedAt"), a.ckUpdatedAt);
+            assertEquals(e.getLong("updatedAt"), a.updatedAt);
+            assertEquals(e.getBoolean("deleted"), a.deleted);
+        }
+    }
+
+    @Test
+    public void fixture_reencryptWithSameSaltNonce_reproducesBytes() throws Exception {
+        // AES-GCM 在 (key, nonce, 明文) 确定下输出确定：用夹具头里的 salt/nonce
+        // 重加密解密出的明文，必须逐字节还原夹具文件——双向证明格式与 KDF 都对齐。
+        byte[] bin = fixtureBytes("sync-fixture.bin");
+        byte[] plain = SyncCrypto.decrypt(FIXTURE_PASSWORD, bin);
+        byte[] salt = Arrays.copyOfRange(bin, 7, 7 + 16);
+        byte[] nonce = Arrays.copyOfRange(bin, 7 + 16, 7 + 16 + 12);
+        byte[] reEncrypted = SyncCrypto.encrypt(FIXTURE_PASSWORD, salt, nonce, plain);
+        assertArrayEquals(bin, reEncrypted);
+    }
+
+    // ---------- 加解密 ----------
+
+    @Test
+    public void encryptDecrypt_roundTrip() throws Exception {
+        byte[] plain = "{\"version\":1}你好".getBytes(StandardCharsets.UTF_8);
+        byte[] encrypted = SyncCrypto.encrypt("p@ss w0rd", plain);
+        assertTrue(encrypted.length > plain.length);
+        assertEquals("MLSYNC1", new String(encrypted, 0, 7, StandardCharsets.US_ASCII));
+        assertArrayEquals(plain, SyncCrypto.decrypt("p@ss w0rd", encrypted));
+    }
+
+    @Test
+    public void decrypt_wrongPasswordOrTampered_fails() throws Exception {
+        byte[] encrypted = SyncCrypto.encrypt("right", "data".getBytes(StandardCharsets.UTF_8));
+        try {
+            SyncCrypto.decrypt("wrong", encrypted);
+            fail("wrong password must fail");
+        } catch (Exception expected) {
+        }
+        byte[] tampered = encrypted.clone();
+        tampered[tampered.length - 1] ^= 0x01;
+        try {
+            SyncCrypto.decrypt("right", tampered);
+            fail("tampered ciphertext must fail");
+        } catch (Exception expected) {
+        }
+        try {
+            SyncCrypto.decrypt("right", "SHORT".getBytes(StandardCharsets.UTF_8));
+            fail("short file must fail");
+        } catch (Exception expected) {
+        }
+    }
+
+    @Test
+    public void sha256Hex_matchesKnownDigest() {
+        // 空串的 SHA-256 是公开已知值（夹具里 bgSha256 用的正是它）
+        assertEquals("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                SyncCrypto.sha256Hex(new byte[0]));
+    }
+
+    // ---------- 合并规则 ----------
+
+    private static SyncAccount rec(String id) {
+        SyncAccount a = new SyncAccount();
+        a.id = id;
+        return a;
+    }
+
+    @Test
+    public void merge_fieldsFromNewerSide() {
+        SyncAccount l = rec("a");
+        l.name = "old";
+        l.updatedAt = 100;
+        SyncAccount r = rec("a");
+        r.name = "new";
+        r.updatedAt = 200;
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r)));
+        assertEquals(1, res.merged.size());
+        assertEquals("new", res.merged.get(0).name);
+        assertEquals(200, res.merged.get(0).updatedAt);
+        // 合并结果与远端完全一致（远端本来就是新版），不需要回写
+        assertFalse(res.docChanged);
+
+        // 反过来本地更新：合并结果与远端不一致，需要回写
+        SyncMerger.Result res2 = SyncMerger.merge(
+                new ArrayList<>(List.of(r)), new ArrayList<>(List.of(l)));
+        assertEquals("new", res2.merged.get(0).name);
+        assertTrue(res2.docChanged);
+    }
+
+    @Test
+    public void merge_localWinsTie() {
+        SyncAccount l = rec("a");
+        l.name = "local";
+        l.updatedAt = 100;
+        SyncAccount r = rec("a");
+        r.name = "remote";
+        r.updatedAt = 100;
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r)));
+        assertEquals("local", res.merged.get(0).name);
+        // 本地胜出且内容与远端不同 → 回写把本地版本推上去
+        assertTrue(res.docChanged);
+    }
+
+    @Test
+    public void merge_ckIndependentOfFields() {
+        // 字段本地新、CK 远端新：字段取本地，CK 取远端并产生导入动作
+        SyncAccount l = rec("a");
+        l.name = "local-name";
+        l.updatedAt = 300;
+        l.ck = "hatch_sess=LOCAL";
+        l.ckUpdatedAt = 100;
+        SyncAccount r = rec("a");
+        r.name = "remote-name";
+        r.updatedAt = 200;
+        r.ck = "hatch_sess=REMOTE";
+        r.ckUpdatedAt = 400;
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r)));
+        SyncAccount m = res.merged.get(0);
+        assertEquals("local-name", m.name);
+        assertEquals("hatch_sess=REMOTE", m.ck);
+        assertEquals(400, m.ckUpdatedAt);
+        assertTrue(res.importCkIds.contains("a"));
+    }
+
+    @Test
+    public void merge_emptyRemoteCk_neverWipesLocal() {
+        SyncAccount l = rec("a");
+        l.ck = "hatch_sess=LOCAL";
+        l.ckUpdatedAt = 100;
+        SyncAccount r = rec("a");
+        r.ck = "";
+        r.ckUpdatedAt = 999;
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r)));
+        assertEquals("hatch_sess=LOCAL", res.merged.get(0).ck);
+        assertFalse(res.importCkIds.contains("a"));
+    }
+
+    @Test
+    public void merge_unknownLocalCk_keepsRemote() {
+        SyncAccount l = rec("a");
+        l.ck = "";
+        l.ckKnown = false; // 档案读不到
+        l.ckUpdatedAt = 500;
+        SyncAccount r = rec("a");
+        r.ck = "hatch_sess=REMOTE";
+        r.ckUpdatedAt = 100;
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r)));
+        assertEquals("hatch_sess=REMOTE", res.merged.get(0).ck);
+        assertTrue(res.importCkIds.contains("a"));
+    }
+
+    @Test
+    public void merge_tombstoneWins_andSkipsCkImport() {
+        SyncAccount l = rec("a");
+        l.name = "alive";
+        l.updatedAt = 100;
+        l.ck = "hatch_sess=LOCAL";
+        l.ckUpdatedAt = 100;
+        SyncAccount r = rec("a");
+        r.deleted = true;
+        r.updatedAt = 200;
+        r.ck = "hatch_sess=REMOTE";
+        r.ckUpdatedAt = 300;
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r)));
+        assertTrue(res.merged.get(0).deleted);
+        assertFalse(res.importCkIds.contains("a"));
+        // 墓碑本就来自远端文档，合并结果与远端一致，不需要回写（本地删号由应用层执行）
+        assertFalse(res.docChanged);
+    }
+
+    @Test
+    public void merge_backgroundDirections() {
+        // 本地背景更新 → 上传；远端背景更新 → 下载；sha 相同 → 都不传
+        SyncAccount l = rec("a");
+        l.hasBackground = true;
+        l.bgSha256 = "aaa";
+        l.bgUpdatedAt = 200;
+        SyncAccount r = rec("a");
+        r.hasBackground = true;
+        r.bgSha256 = "bbb";
+        r.bgUpdatedAt = 100;
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r)));
+        assertTrue(res.uploadBgIds.contains("a"));
+        assertFalse(res.downloadBgIds.contains("a"));
+        assertEquals("aaa", res.merged.get(0).bgSha256);
+
+        SyncMerger.Result res2 = SyncMerger.merge(
+                new ArrayList<>(List.of(r)), new ArrayList<>(List.of(l)));
+        assertTrue(res2.downloadBgIds.contains("a"));
+        assertFalse(res2.uploadBgIds.contains("a"));
+
+        SyncAccount r2 = rec("a");
+        r2.hasBackground = true;
+        r2.bgSha256 = "aaa";
+        r2.bgUpdatedAt = 50;
+        SyncMerger.Result res3 = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r2)));
+        assertFalse(res3.uploadBgIds.contains("a"));
+        assertFalse(res3.downloadBgIds.contains("a"));
+    }
+
+    @Test
+    public void merge_union_localOnlyAndRemoteOnly() {
+        SyncAccount l = rec("local-1");
+        l.hasBackground = true;
+        l.bgSha256 = "aaa";
+        SyncAccount r = rec("remote-1");
+        r.hasBackground = true;
+        r.bgSha256 = "bbb";
+        SyncAccount tomb = rec("remote-2");
+        tomb.deleted = true;
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r, tomb)));
+        assertEquals(3, res.merged.size());
+        assertTrue(res.docChanged); // 本地独有条目需要回写远端
+        assertTrue(res.uploadBgIds.contains("local-1"));
+        assertTrue(res.downloadBgIds.contains("remote-1"));
+        assertFalse(res.downloadBgIds.contains("remote-2")); // 墓碑不拉背景
+    }
+
+    // ---------- 记录 JSON / 标签 ----------
+
+    @Test
+    public void syncAccount_jsonRoundTrip() throws Exception {
+        SyncAccount a = rec("acc-x");
+        a.name = "muse01";
+        a.tags = "主力,电商";
+        a.avatar = "m";
+        a.proxyHome = "http://h:1";
+        a.proxyOutside = "http://o:2";
+        a.proxyMode = "home";
+        a.hasBackground = true;
+        a.bgSha256 = "abc";
+        a.bgUpdatedAt = 11;
+        a.ck = "hatch_sess=V";
+        a.ckUpdatedAt = 12;
+        a.updatedAt = 13;
+        SyncAccount back = SyncAccount.fromJson(a.toJson());
+        assertTrue(a.sameContentAs(back));
+        assertEquals(List.of("主力", "电商"), SyncAccount.tagsFromString(back.tags));
+        assertEquals("主力,电商", SyncAccount.tagsToString(List.of("主力", "电商")));
+    }
+
+    @Test
+    public void doc_jsonRoundTrip() throws Exception {
+        SyncAccount.Doc doc = new SyncAccount.Doc();
+        doc.deviceId = "dev-1";
+        doc.updatedAt = 42;
+        doc.accounts.add(rec("a"));
+        SyncAccount.Doc back = SyncAccount.docFromJson(SyncAccount.docToJson(doc));
+        assertNotNull(back);
+        assertEquals("dev-1", back.deviceId);
+        assertEquals(42, back.updatedAt);
+        assertEquals(1, back.accounts.size());
+    }
+
+    // ---------- 本地账号编解码新字段 ----------
+
+    @Test
+    public void accountCodec_syncFieldsRoundTrip() {
+        Account a = new Account(7, "muse07");
+        a.syncId = "acc-7";
+        a.updatedAt = 1000;
+        a.ckUpdatedAt = 2000;
+        a.bgUpdatedAt = 3000;
+        String json = AccountJsonCodec.toJson(new ArrayList<>(List.of(a)));
+        List<Account> back = AccountJsonCodec.fromJsonOrNull(json);
+        assertNotNull(back);
+        assertEquals(1, back.size());
+        assertEquals("acc-7", back.get(0).syncId);
+        assertEquals(1000, back.get(0).updatedAt);
+        assertEquals(2000, back.get(0).ckUpdatedAt);
+        assertEquals(3000, back.get(0).bgUpdatedAt);
+    }
+
+    @Test
+    public void accountCodec_legacyJson_defaultsZero() {
+        List<Account> back = AccountJsonCodec.fromJsonOrNull(
+                "[{\"id\":3,\"name\":\"old\"}]");
+        assertNotNull(back);
+        assertEquals(1, back.size());
+        assertEquals("", back.get(0).syncId);
+        assertEquals(0, back.get(0).updatedAt);
+        assertEquals(0, back.get(0).ckUpdatedAt);
+        assertEquals(0, back.get(0).bgUpdatedAt);
+    }
+}

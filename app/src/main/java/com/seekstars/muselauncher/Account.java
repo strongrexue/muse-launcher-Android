@@ -31,6 +31,14 @@ public class Account {
     public String effectiveSource = "";
     /** 标签（侧栏可按标签搜索） */
     public List<String> tags = new ArrayList<>();
+    /** NAS 同步用的稳定字符串 id（协议层 id）；空 = 尚未分配，按需以 "acc-<本地id>" 生成 */
+    public String syncId = "";
+    /** 账号字段最后修改时间（同步合并按此取新，旧数据默认 0） */
+    public long updatedAt;
+    /** CK 最后同步确认时间（CK 独立合并，只在导入/导出确认后推进，旧数据默认 0） */
+    public long ckUpdatedAt;
+    /** 背景图最后修改时间（背景独立合并，旧数据默认 0） */
+    public long bgUpdatedAt;
     /** 登录态：运行时从 CookieManager 探测，不持久化 */
     public boolean logged;
 

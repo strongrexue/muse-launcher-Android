@@ -28,6 +28,18 @@ public class AccountsStore {
     private static final String KEY_TASK_BOARD_ENABLED = "task_board_enabled";
     private static final String KEY_COMPLETION_SOUND = "completion_sound_enabled";
     private static final String KEY_LANGUAGE = "app_language";
+    private static final String KEY_SYNC_ENABLED = "nas_sync_enabled";
+    private static final String KEY_SYNC_KEY = "nas_sync_key";
+    private static final String KEY_SYNC_BASES = "nas_sync_bases";
+    private static final String KEY_SYNC_DEVICE_ID = "nas_sync_device_id";
+    private static final String KEY_SYNC_LAST_AT = "nas_sync_last_at";
+    private static final String KEY_SYNC_LAST_ERROR = "nas_sync_last_error";
+    private static final String KEY_SYNC_TOMBSTONES = "nas_sync_tombstones";
+    private static final String KEY_SYNC_CK_HASHES = "nas_sync_ck_hashes";
+    private static final String KEY_SYNC_STAMPED = "nas_sync_stamped";
+    /** 同步基地址默认值：家里局域网 NAS 优先，其次 NetBird 地址（与 Windows 端一致） */
+    public static final String DEFAULT_SYNC_BASES =
+            "http://192.168.124.251:39281,http://10.99.59.196:39281";
 
     private final KeyValueStore prefs;
     private final List<Account> accounts = new ArrayList<>();
@@ -127,11 +139,36 @@ public class AccountsStore {
     /** 新建账号，默认名 "Muse N"（N 与账号 id 一致）。 */
     public synchronized Account addDefault() {
         Account a = new Account(nextId, "Muse " + nextId);
+        a.updatedAt = System.currentTimeMillis();
         nextId++;
         accounts.add(a);
         currentId = a.id;
         save();
         return a;
+    }
+
+    /**
+     * 同步导入专用：新建账号并指定协议层 syncId（保留远端 id 不变），
+     * 其余字段由调用方在返回的 Account 上填好后自行 save()。
+     */
+    public synchronized Account addWithSyncId(String syncId, String name) {
+        Account a = new Account(nextId, name);
+        a.syncId = syncId != null ? syncId : "";
+        nextId++;
+        accounts.add(a);
+        if (currentId < 0) currentId = a.id;
+        save();
+        return a;
+    }
+
+    /** 按 syncId 找账号（同步层用）；syncId 为空时不匹配任何账号 */
+    public synchronized Account findBySyncId(String syncId) {
+        if (syncId == null || syncId.isEmpty()) return null;
+        for (Account a : accounts) {
+            String sid = a.syncId != null && !a.syncId.isEmpty() ? a.syncId : "acc-" + a.id;
+            if (syncId.equals(sid)) return a;
+        }
+        return null;
     }
 
     /** 新建账号并继承指定代理（国内直连 muse.ai 不通，新环境沿用可用网络路径），返回新账号。 */
@@ -164,6 +201,7 @@ public class AccountsStore {
         Account a = findById(id);
         if (a == null) return false;
         a.name = name;
+        a.updatedAt = System.currentTimeMillis();
         return save();
     }
 
@@ -266,6 +304,95 @@ public class AccountsStore {
 
     public synchronized void setCompletionSoundEnabled(boolean enabled) {
         prefs.putBoolean(KEY_COMPLETION_SOUND, enabled);
+    }
+
+    // ---------- NAS 账号同步设置 ----------
+
+    /** NAS 同步总开关（默认关闭，主动开启后才会在启动/账号变更时自动同步） */
+    public synchronized boolean isSyncEnabled() {
+        return prefs.getBoolean(KEY_SYNC_ENABLED, false);
+    }
+
+    public synchronized void setSyncEnabled(boolean enabled) {
+        prefs.putBoolean(KEY_SYNC_ENABLED, enabled);
+    }
+
+    /** 同步口令：一物两用，既是同步文件加密口令也是 NAS 传输 Basic Auth 密码 */
+    public synchronized String getSyncKey() {
+        String v = prefs.getString(KEY_SYNC_KEY, "");
+        return v == null ? "" : v;
+    }
+
+    public synchronized void setSyncKey(String key) {
+        prefs.putString(KEY_SYNC_KEY, key == null ? "" : key);
+    }
+
+    /** 同步基地址列表（逗号分隔，按顺序尝试）；空 = 用默认值 */
+    public synchronized String getSyncBases() {
+        String v = prefs.getString(KEY_SYNC_BASES, "");
+        return v == null || v.trim().isEmpty() ? DEFAULT_SYNC_BASES : v;
+    }
+
+    public synchronized void setSyncBases(String bases) {
+        prefs.putString(KEY_SYNC_BASES, bases == null ? "" : bases.trim());
+    }
+
+    /** 本机同步设备 id（首次同步时生成并固定，写进同步文件供对端识别来源） */
+    public synchronized String getSyncDeviceId() {
+        String v = prefs.getString(KEY_SYNC_DEVICE_ID, "");
+        return v == null ? "" : v;
+    }
+
+    public synchronized void setSyncDeviceId(String deviceId) {
+        prefs.putString(KEY_SYNC_DEVICE_ID, deviceId == null ? "" : deviceId);
+    }
+
+    /** 上次同步成功时间（ms）；0 = 从未成功同步过 */
+    public synchronized long getSyncLastAt() {
+        return prefs.getLong(KEY_SYNC_LAST_AT, 0L);
+    }
+
+    public synchronized void setSyncLastAt(long timestampMs) {
+        prefs.putLong(KEY_SYNC_LAST_AT, Math.max(0L, timestampMs));
+    }
+
+    /** 上次同步失败原因（成功后清空）；空 = 无失败记录 */
+    public synchronized String getSyncLastError() {
+        String v = prefs.getString(KEY_SYNC_LAST_ERROR, "");
+        return v == null ? "" : v;
+    }
+
+    public synchronized void setSyncLastError(String error) {
+        prefs.putString(KEY_SYNC_LAST_ERROR, error == null ? "" : error);
+    }
+
+    /** 已删除账号的同步墓碑 JSON（SyncAccount 数组序列化，同步层维护） */
+    public synchronized String getSyncTombstones() {
+        String v = prefs.getString(KEY_SYNC_TOMBSTONES, "");
+        return v == null ? "" : v;
+    }
+
+    public synchronized void setSyncTombstones(String json) {
+        prefs.putString(KEY_SYNC_TOMBSTONES, json == null ? "" : json);
+    }
+
+    /** 各账号上次已同步 CK 的 sha256 指纹 JSON（判断本地 CK 是否有新变化，不存明文） */
+    public synchronized String getSyncCkHashes() {
+        String v = prefs.getString(KEY_SYNC_CK_HASHES, "");
+        return v == null ? "" : v;
+    }
+
+    public synchronized void setSyncCkHashes(String json) {
+        prefs.putString(KEY_SYNC_CK_HASHES, json == null ? "" : json);
+    }
+
+    /** 是否已做过「首次启用同步」的本地时间戳盖章（避免老账号被远端空值覆盖） */
+    public synchronized boolean isSyncStamped() {
+        return prefs.getBoolean(KEY_SYNC_STAMPED, false);
+    }
+
+    public synchronized void setSyncStamped(boolean stamped) {
+        prefs.putBoolean(KEY_SYNC_STAMPED, stamped);
     }
 
     /** 界面语言偏好：system（跟随系统，默认）/ zh（简体中文）/ en（English） */

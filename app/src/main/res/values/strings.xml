@@ -222,6 +222,23 @@
     <string name="gs_sound_sub_off">Off · No sound when replies complete</string>
     <string name="toast_sound_on">Completion sound enabled</string>
     <string name="toast_sound_off">Completion sound disabled</string>
+    <!-- NAS account sync -->
+    <string name="gs_sync_title">Account Sync (NAS)</string>
+    <string name="gs_sync_status_off">Off · Accounts are only stored on this device</string>
+    <string name="gs_sync_status_never">On · Not synced yet</string>
+    <string name="gs_sync_status_ok">On · Last synced %1$s</string>
+    <string name="gs_sync_status_error">Sync failed · %1$s</string>
+    <string name="gs_sync_key_hint">Sync passphrase (also the NAS password)</string>
+    <string name="gs_sync_bases_hint">NAS addresses, comma separated</string>
+    <string name="gs_sync_now">Sync now</string>
+    <string name="toast_sync_ok">Sync complete</string>
+    <string name="toast_sync_failed">Sync failed: %1$s</string>
+    <string name="err_sync_disabled">Account sync is off</string>
+    <string name="err_sync_no_key">Set a sync passphrase first</string>
+    <string name="err_sync_unreachable">Cannot reach the NAS (all addresses failed)</string>
+    <string name="err_sync_auth">NAS authentication failed (wrong sync passphrase)</string>
+    <string name="err_sync_bad_file">Cannot decrypt the sync file (wrong passphrase or file corrupted)</string>
+    <string name="err_sync_http">NAS returned HTTP %1$d</string>
     <string name="toast_language_changed">Language updated</string>
     <string name="gs_badge_both">L%d · Tasks</string>
     <string name="gs_badge_approve">Auto L%d</string>

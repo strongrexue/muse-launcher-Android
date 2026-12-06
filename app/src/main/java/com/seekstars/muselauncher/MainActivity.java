@@ -187,6 +187,8 @@ public class MainActivity extends AppCompatActivity {
     private TextView globalSettingsBadge;
     private int autoApproveLevel;
     private Dialog globalSettingsDialog;
+    /** 全局设置弹窗里的同步状态行（同步结束时回写，弹窗关掉后置空） */
+    private TextView syncStatusView;
     private View updateBadgeDot;
     private TextView updateVersionSub;
     private final TaskBoardStore taskBoard = new TaskBoardStore();
@@ -456,6 +458,12 @@ public class MainActivity extends AppCompatActivity {
                 checkForUpdates(false);
             }
         }, 3500L);
+        // 冷启动后延迟 1.2 秒做一次 NAS 账号同步（仅启用时，未启用 NasSync 内部直接返回）
+        mainHandler.postDelayed(() -> {
+            if (!isFinishing() && !isDestroyed() && store != null) {
+                NasSync.start(syncHost, false);
+            }
+        }, 1200L);
 
         btnRailExpand.setOnClickListener(v -> drawerLayout.openDrawer(drawerContent));
         // 与 Windows 版一致：抽屉头部「<」把整个侧边栏（rail + 抽屉入口）收起进入沉浸态；
@@ -970,6 +978,57 @@ public class MainActivity extends AppCompatActivity {
             });
         }
 
+        // NAS 账号同步（默认关闭；口令同时作加密口令与传输认证）
+        TextView gsSyncStatus = content.findViewById(R.id.gsSyncStatus);
+        TextView gsBtnSync = content.findViewById(R.id.gsBtnSync);
+        EditText gsSyncKey = content.findViewById(R.id.gsSyncKey);
+        EditText gsSyncBases = content.findViewById(R.id.gsSyncBases);
+        TextView gsBtnSyncNow = content.findViewById(R.id.gsBtnSyncNow);
+        syncStatusView = gsSyncStatus;
+        if (gsSyncKey != null) gsSyncKey.setText(store.getSyncKey());
+        if (gsSyncBases != null) gsSyncBases.setText(store.getSyncBases());
+        Runnable saveSyncFields = () -> {
+            if (gsSyncKey != null) store.setSyncKey(gsSyncKey.getText().toString().trim());
+            if (gsSyncBases != null) store.setSyncBases(gsSyncBases.getText().toString());
+        };
+        Runnable refreshSyncCard = () -> {
+            Context cardCtx = themedContext();
+            boolean on = store.isSyncEnabled();
+            if (gsSyncStatus != null) gsSyncStatus.setText(syncStatusText());
+            if (gsBtnSync != null) {
+                gsBtnSync.setText(on ? R.string.gs_state_on : R.string.gs_state_off);
+                gsBtnSync.setBackground(ContextCompat.getDrawable(cardCtx,
+                        on ? R.drawable.bg_blue_btn : R.drawable.bg_editbtn));
+                gsBtnSync.setTextColor(on ? 0xFFFFFFFF
+                        : ContextCompat.getColor(cardCtx, R.color.btn_gray_text));
+            }
+        };
+        refreshSyncCard.run();
+        if (gsBtnSync != null) {
+            gsBtnSync.setOnClickListener(v -> {
+                saveSyncFields.run();
+                boolean on = !store.isSyncEnabled();
+                store.setSyncEnabled(on);
+                if (on) {
+                    NasSync.stampForFirstEnable(store);
+                    NasSync.start(syncHost, false);
+                }
+                refreshSyncCard.run();
+            });
+        }
+        if (gsBtnSyncNow != null) {
+            gsBtnSyncNow.setOnClickListener(v -> {
+                saveSyncFields.run();
+                if (!store.isSyncEnabled()) store.setSyncEnabled(true);
+                NasSync.stampForFirstEnable(store);
+                NasSync.start(syncHost, true);
+            });
+        }
+        dialog.setOnDismissListener(d -> {
+            saveSyncFields.run();
+            if (syncStatusView == gsSyncStatus) syncStatusView = null;
+        });
+
         // 同步下载目录
         String treeUri = store.getDownloadTreeUri();
         boolean hasCustomDir = treeUri != null && !treeUri.isEmpty();
@@ -1149,6 +1208,87 @@ public class MainActivity extends AppCompatActivity {
         if (last != null && now - last < 15_000L) return;
         lastCompletionSoundAt.put(key, now);
         CompletionSoundPlayer.play(this);
+    }
+
+    // ---------- NAS 账号同步（NasSync 的宿主回调） ----------
+
+    private final NasSync.Host syncHost = new NasSync.Host() {
+        @Override
+        public AccountsStore store() {
+            return store;
+        }
+
+        @Override
+        public Context context() {
+            return MainActivity.this;
+        }
+
+        @Override
+        public Map<Long, String> readLiveCookies() {
+            Map<Long, String> out = new HashMap<>();
+            if (profileStore == null) return out;
+            for (Account a : store.all()) {
+                try {
+                    Profile p = profileStore.getProfile(profileName(a.id));
+                    if (p == null) continue; // 档案还没建出来：CK 未知，不放进 map
+                    String cookies = p.getCookieManager().getCookie("https://muse.ai/");
+                    if (cookies != null) out.put(a.id, cookies);
+                } catch (Exception ignored) {
+                }
+            }
+            return out;
+        }
+
+        @Override
+        public void handleRemovedAccounts(Set<Long> localIds) {
+            // 数据层（存储/档案/背景）已由 NasSync 处理，这里只清 UI 侧资源，与 deleteAccount 对齐
+            for (long id : localIds) {
+                WebView wv = webViews.remove(id);
+                if (wv != null) {
+                    if (wv == currentWebView) currentWebView = null;
+                    webLoaded.remove((int) id);
+                    destroyWebView(wv);
+                }
+                ShortcutsHelper.disable(MainActivity.this, id);
+                probeActiveAccounts.remove(id);
+                taskBoard.removeByAccount(id);
+            }
+            renderTaskBoard();
+            long cur = store.getCurrentId();
+            if (cur >= 0) switchTo(cur, true);
+            else updateBackToMuseButton();
+        }
+
+        @Override
+        public void dataChanged() {
+            renderAccounts();
+            refreshLogged(true);
+            refreshBackgroundLayer();
+        }
+
+        @Override
+        public void finished(String error, boolean manual) {
+            refreshSyncStatusView();
+            if (manual) {
+                toast(error == null ? getString(R.string.toast_sync_ok)
+                        : getString(R.string.toast_sync_failed, error));
+            }
+        }
+    };
+
+    private void refreshSyncStatusView() {
+        if (syncStatusView != null) syncStatusView.setText(syncStatusText());
+    }
+
+    private String syncStatusText() {
+        if (store == null || !store.isSyncEnabled()) return getString(R.string.gs_sync_status_off);
+        String err = store.getSyncLastError();
+        if (err != null && !err.isEmpty()) return getString(R.string.gs_sync_status_error, err);
+        long at = store.getSyncLastAt();
+        if (at <= 0) return getString(R.string.gs_sync_status_never);
+        return getString(R.string.gs_sync_status_ok,
+                new java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+                        .format(new java.util.Date(at)));
     }
 
     /** 在 webContainer 最底层铺背景图层（图 + 主题色遮罩），WebView 后续 addView 都在其上 */
@@ -2121,6 +2261,7 @@ public class MainActivity extends AppCompatActivity {
             }
             renderAccounts();
             refreshBackgroundLayer();
+            NasSync.requestDelayed(syncHost);
             // CK 导入成功回流：自动切到该账号（switchTo 会应用它自己的代理并关抽屉）
             // 并刷新页面，让刚写入的登录态立刻生效、肉眼可见
             boolean cookieImported = data != null
@@ -3703,6 +3844,7 @@ public class MainActivity extends AppCompatActivity {
         confirmDelId = -1;
         switchTo(a.id, true);
         toast(getString(R.string.toast_created, a.name));
+        NasSync.requestDelayed(syncHost);
     }
 
     private boolean switchTo(long id, boolean animate) {
@@ -3794,6 +3936,7 @@ public class MainActivity extends AppCompatActivity {
         ShortcutsHelper.refresh(this, a, null);
         renderAccounts();
         toast(getString(R.string.toast_renamed, name));
+        NasSync.requestDelayed(syncHost);
     }
 
     private void deleteAccount(long id) {
@@ -3803,6 +3946,8 @@ public class MainActivity extends AppCompatActivity {
             toast(getString(R.string.toast_config_save_failed));
             return;
         }
+        // 同步启用时登记墓碑，让这次删除能传播到对端（须在账号对象还可读时登记）
+        NasSync.recordDeletion(store, a);
         try {
             Profile p = profileStore.getProfile(profileName(id));
             if (p != null) {
@@ -3831,6 +3976,7 @@ public class MainActivity extends AppCompatActivity {
         renderTaskBoard();
         renderAccounts();
         toast(getString(R.string.toast_deleted));
+        NasSync.requestDelayed(syncHost);
         long cur = store.getCurrentId();
         if (cur >= 0) switchTo(cur, true);
         else updateBackToMuseButton();

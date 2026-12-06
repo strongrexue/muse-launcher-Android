@@ -35,6 +35,10 @@ final class AccountJsonCodec {
                 JSONArray tagArr = new JSONArray();
                 for (String t : a.tags) tagArr.put(t);
                 o.put("tags", tagArr);
+                if (a.syncId != null && !a.syncId.isEmpty()) o.put("sync_id", a.syncId);
+                o.put("updated_at", a.updatedAt);
+                o.put("ck_updated_at", a.ckUpdatedAt);
+                o.put("bg_updated_at", a.bgUpdatedAt);
                 arr.put(o);
             }
             return arr.toString();
@@ -84,6 +88,10 @@ final class AccountJsonCodec {
                         if (!t.isEmpty()) a.tags.add(t);
                     }
                 }
+                a.syncId = o.optString("sync_id", "");
+                a.updatedAt = o.optLong("updated_at", 0L);
+                a.ckUpdatedAt = o.optLong("ck_updated_at", 0L);
+                a.bgUpdatedAt = o.optLong("bg_updated_at", 0L);
                 out.add(a);
             } catch (Exception ignoredEntry) {
                 // 单条损坏不影响其余条目

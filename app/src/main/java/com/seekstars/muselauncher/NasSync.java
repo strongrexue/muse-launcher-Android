@@ -1,0 +1,468 @@
+package com.seekstars.muselauncher;
+
+import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
+
+import androidx.webkit.Profile;
+import androidx.webkit.ProfileStore;
+
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * NAS 账号同步引擎（Android 侧编排层）：把本地账号快照与 NAS 上的加密同步文件
+ * （MLSYNC1，协议见 {@link SyncCrypto} / {@link SyncAccount} / {@link SyncMerger}）
+ * 拉齐，规则与 Windows 端完全一致。
+ *
+ * 线程模型：{@link #start} 必须在主线程调用（读各账号 Profile 的 Cookie 只能在主线程）；
+ * 网络与加解密在后台线程；合并结果回主线程应用（写存储、导入 CK、落背景图）。
+ * 同步失败只记状态（AccountsStore 的 syncLastError），不弹窗；手动触发时由 Host 决定是否 toast。
+ *
+ * CK 新鲜度判断：本地不存 CK 明文，只存上次已同步 CK 的 sha256 指纹；
+ * 实时 Cookie 与指纹不一致 = 本地登录态有新变化，把 ckUpdatedAt 盖为当前时间参与合并。
+ */
+final class NasSync {
+
+    interface Host {
+        AccountsStore store();
+
+        Context context();
+
+        /** 主线程：读每个账号档案当前的 muse.ai Cookie 头；档案不存在/读不到的账号不要放进 map（表示未知） */
+        Map<Long, String> readLiveCookies();
+
+        /** 主线程：这些本地账号已被同步删除，WebView 等 UI 资源由 Host 清理（数据层已处理完） */
+        void handleRemovedAccounts(Set<Long> localIds);
+
+        /** 主线程：本地数据有变更，刷新账号列表等 UI */
+        void dataChanged();
+
+        /** 主线程：本轮结束。error == null 表示成功；manual 表示用户手动触发（可 toast 结果） */
+        void finished(String error, boolean manual);
+    }
+
+    private static final AtomicBoolean IN_FLIGHT = new AtomicBoolean(false);
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static Runnable pendingDelayed;
+
+    private NasSync() {
+    }
+
+    static String syncIdFor(Account a) {
+        return a.syncId != null && !a.syncId.isEmpty() ? a.syncId : "acc-" + a.id;
+    }
+
+    /** 账号增删改后的防抖同步（1.5 秒内多次变更只跑一轮）；未启用时直接忽略 */
+    static void requestDelayed(Host host) {
+        if (!host.store().isSyncEnabled()) return;
+        if (pendingDelayed != null) MAIN.removeCallbacks(pendingDelayed);
+        pendingDelayed = () -> {
+            pendingDelayed = null;
+            start(host, false);
+        };
+        MAIN.postDelayed(pendingDelayed, 1500L);
+    }
+
+    /**
+     * 本地删号时登记墓碑（仅同步启用时），让删除能传播到对端；
+     * 必须在账号从存储移除前调用（需要读它的字段），或传入已捕获的账号对象。
+     */
+    static void recordDeletion(AccountsStore store, Account a) {
+        if (a == null || !store.isSyncEnabled()) return;
+        SyncAccount tomb = new SyncAccount();
+        tomb.id = syncIdFor(a);
+        tomb.name = a.name;
+        tomb.tags = SyncAccount.tagsToString(a.tags);
+        tomb.avatar = a.avatar;
+        tomb.proxyHome = a.proxyHome;
+        tomb.proxyOutside = a.proxyOutside;
+        tomb.proxyMode = a.proxyMode;
+        tomb.ckUpdatedAt = a.ckUpdatedAt;
+        tomb.updatedAt = System.currentTimeMillis();
+        tomb.deleted = true;
+        List<SyncAccount> list = SyncAccount.listFromJson(store.getSyncTombstones());
+        list.removeIf(x -> x.id.equals(tomb.id));
+        list.add(tomb);
+        try {
+            store.setSyncTombstones(SyncAccount.listToJson(list));
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 首次启用同步时盖章：本地账号 updatedAt 统一盖为当前时间，避免老账号被远端空值覆盖 */
+    static void stampForFirstEnable(AccountsStore store) {
+        if (store.isSyncStamped()) return;
+        long now = System.currentTimeMillis();
+        for (Account a : store.all()) {
+            if (a.syncId == null || a.syncId.isEmpty()) a.syncId = "acc-" + a.id;
+            a.updatedAt = now;
+            if (a.hasBackground && a.bgUpdatedAt == 0) a.bgUpdatedAt = now;
+        }
+        store.save();
+        store.setSyncStamped(true);
+    }
+
+    static String deviceId(AccountsStore store) {
+        String id = store.getSyncDeviceId();
+        if (id == null || id.isEmpty()) {
+            id = UUID.randomUUID().toString();
+            store.setSyncDeviceId(id);
+        }
+        return id;
+    }
+
+    static List<String> parseBases(AccountsStore store) {
+        List<String> out = new ArrayList<>();
+        String raw = store.getSyncBases();
+        if (raw != null) {
+            for (String part : raw.split("[,\\s]+")) {
+                String b = part.trim();
+                if (b.startsWith("http://") || b.startsWith("https://")) out.add(b);
+            }
+        }
+        return out;
+    }
+
+    /** 启动一轮同步。必须在主线程调用。未启用/无口令时静默记状态（手动触发会回调 finished 报原因）。 */
+    static void start(final Host host, final boolean manual) {
+        final AccountsStore store = host.store();
+        final Context ctx = host.context();
+        if (!store.isSyncEnabled()) {
+            if (manual) host.finished(ctx.getString(R.string.err_sync_disabled), true);
+            return;
+        }
+        final String password = store.getSyncKey();
+        if (password.isEmpty()) {
+            String err = ctx.getString(R.string.err_sync_no_key);
+            store.setSyncLastError(err);
+            if (manual) host.finished(err, true);
+            return;
+        }
+        if (!IN_FLIGHT.compareAndSet(false, true)) return; // 已有一轮在跑，本轮跳过
+
+        // ---- 主线程：构建本地快照（字段 + 实时 CK；背景字节留到后台线程读） ----
+        boolean idDirty = false;
+        for (Account a : store.all()) {
+            if (a.syncId == null || a.syncId.isEmpty()) {
+                a.syncId = "acc-" + a.id;
+                idDirty = true;
+            }
+        }
+        if (idDirty) store.save();
+        final Map<Long, String> liveCk = host.readLiveCookies();
+        final List<LocalSnap> snaps = new ArrayList<>();
+        for (Account a : store.all()) {
+            LocalSnap s = new LocalSnap();
+            s.localId = a.id;
+            SyncAccount rec = new SyncAccount();
+            rec.id = a.syncId;
+            rec.name = a.name;
+            rec.tags = SyncAccount.tagsToString(a.tags);
+            rec.avatar = a.avatar;
+            rec.proxyHome = a.proxyHome;
+            rec.proxyOutside = a.proxyOutside;
+            rec.proxyMode = ProxyResolver.normalizeMode(a.proxyMode);
+            rec.bgUpdatedAt = a.bgUpdatedAt;
+            rec.ckUpdatedAt = a.ckUpdatedAt;
+            rec.updatedAt = a.updatedAt;
+            s.rec = rec;
+            snaps.add(s);
+        }
+        final List<SyncAccount> tombstones = SyncAccount.listFromJson(store.getSyncTombstones());
+        final List<String> bases = parseBases(store);
+        final String deviceId = deviceId(store);
+
+        new Thread(() -> {
+            try {
+                SyncOutcome outcome = doSync(ctx, store, password, bases, deviceId,
+                        snaps, tombstones, liveCk);
+                MAIN.post(() -> {
+                    IN_FLIGHT.set(false);
+                    applyResult(host, outcome);
+                    store.setSyncLastAt(System.currentTimeMillis());
+                    store.setSyncLastError("");
+                    host.finished(null, manual);
+                });
+            } catch (Exception e) {
+                final String err = describeError(ctx, e);
+                MAIN.post(() -> {
+                    IN_FLIGHT.set(false);
+                    store.setSyncLastError(err);
+                    host.finished(err, manual);
+                });
+            }
+        }, "nas-sync").start();
+    }
+
+    private static final class LocalSnap {
+        long localId;
+        SyncAccount rec;
+    }
+
+    private static final class SyncOutcome {
+        List<SyncAccount> merged;
+        Map<String, byte[]> downloadedBg;
+        Set<String> importCkIds;
+    }
+
+    /** 后台线程：补全快照（背景指纹/CK 新鲜度）→ 拉远端 → 合并 → 传背景 → 回写文档 → 下载背景 */
+    private static SyncOutcome doSync(Context ctx, AccountsStore store, String password,
+                                      List<String> bases, String deviceId,
+                                      List<LocalSnap> snaps, List<SyncAccount> tombstones,
+                                      Map<Long, String> liveCk) throws Exception {
+        long now = System.currentTimeMillis();
+        Map<String, byte[]> localBgBytes = new HashMap<>();
+        JSONObject ckHashes = parseJsonObject(store.getSyncCkHashes());
+        List<SyncAccount> local = new ArrayList<>();
+        for (LocalSnap s : snaps) {
+            SyncAccount rec = s.rec;
+            byte[] bg = BackgroundStore.savedBytes(ctx, s.localId);
+            // 背景以实际文件为准：账号声称有图但文件不在，按无图参与合并（sha 也置空）
+            Account owner = store.findById(s.localId);
+            if (owner != null && owner.hasBackground && bg != null) {
+                rec.hasBackground = true;
+                rec.bgSha256 = SyncCrypto.sha256Hex(bg);
+                localBgBytes.put(rec.id, bg);
+            } else {
+                rec.hasBackground = false;
+                rec.bgSha256 = "";
+            }
+            String live = liveCk.get(s.localId);
+            if (live == null) {
+                rec.ck = "";
+                rec.ckKnown = false; // 档案不存在/读不到：CK 未知，不作为合并来源
+            } else {
+                rec.ck = live;
+                rec.ckKnown = true;
+                if (!live.isEmpty()) {
+                    String hash = SyncCrypto.sha256Hex(live.getBytes(StandardCharsets.UTF_8));
+                    if (!hash.equals(ckHashes.optString(rec.id, ""))) {
+                        rec.ckUpdatedAt = now; // 本地登录态变了（新登录/换号），按最新参与合并
+                    }
+                }
+            }
+            local.add(rec);
+        }
+        local.addAll(tombstones);
+
+        SyncHttpClient.Session session = SyncHttpClient.openSession(bases, password);
+        List<SyncAccount> remote = new ArrayList<>();
+        if (session.docBytes != null) {
+            byte[] plain;
+            try {
+                plain = SyncCrypto.decrypt(password, session.docBytes);
+            } catch (Exception e) {
+                throw new SyncFailure(ctx.getString(R.string.err_sync_bad_file));
+            }
+            SyncAccount.Doc remoteDoc = SyncAccount.docFromJson(
+                    new String(plain, StandardCharsets.UTF_8));
+            if (remoteDoc == null) {
+                throw new SyncFailure(ctx.getString(R.string.err_sync_bad_file));
+            }
+            remote = remoteDoc.accounts;
+        }
+
+        SyncMerger.Result merged = SyncMerger.merge(local, remote);
+
+        for (String id : merged.uploadBgIds) {
+            byte[] bytes = localBgBytes.get(id);
+            if (bytes != null) {
+                SyncHttpClient.put(session.base, SyncHttpClient.bgPath(id), bytes, password);
+            }
+        }
+        if (merged.docChanged) {
+            SyncAccount.Doc out = new SyncAccount.Doc();
+            out.deviceId = deviceId;
+            out.updatedAt = now;
+            out.accounts.addAll(merged.merged);
+            byte[] encrypted = SyncCrypto.encrypt(password,
+                    SyncAccount.docToJson(out).getBytes(StandardCharsets.UTF_8));
+            SyncHttpClient.put(session.base, SyncHttpClient.DOC_PATH, encrypted, password);
+        }
+        Map<String, byte[]> downloadedBg = new HashMap<>();
+        for (String id : merged.downloadBgIds) {
+            try {
+                byte[] bytes = SyncHttpClient.get(session.base,
+                        SyncHttpClient.bgPath(id), password);
+                if (bytes != null) downloadedBg.put(id, bytes);
+            } catch (IOException ignored) {
+                // 背景图拉不到不拖垮整轮同步：本地先保持原状，下一轮按 sha 不一致自动重试
+            }
+        }
+        SyncOutcome outcome = new SyncOutcome();
+        outcome.merged = merged.merged;
+        outcome.downloadedBg = downloadedBg;
+        outcome.importCkIds = merged.importCkIds;
+        return outcome;
+    }
+
+    /** 主线程：把合并结果落到本地存储/档案/背景文件，并更新墓碑与 CK 指纹 */
+    private static void applyResult(Host host, SyncOutcome outcome) {
+        Context ctx = host.context();
+        AccountsStore store = host.store();
+        Map<String, SyncAccount> mergedById = new LinkedHashMap<>();
+        for (SyncAccount rec : outcome.merged) mergedById.put(rec.id, rec);
+
+        List<SyncAccount> tombstones = new ArrayList<>();
+        Set<Long> removedIds = new LinkedHashSet<>();
+        boolean dirty = false;
+        for (SyncAccount rec : outcome.merged) {
+            if (rec.deleted) {
+                tombstones.add(rec);
+                Account localAcc = store.findBySyncId(rec.id);
+                if (localAcc != null) {
+                    long lid = localAcc.id;
+                    store.remove(lid);
+                    BackgroundStore.clear(ctx, lid);
+                    AvatarStore.clear(ctx, lid);
+                    wipeProfile(lid);
+                    removedIds.add(lid);
+                    dirty = true;
+                }
+                continue;
+            }
+            Account localAcc = store.findBySyncId(rec.id);
+            if (localAcc == null) {
+                localAcc = store.addWithSyncId(rec.id, rec.name);
+                applyFields(localAcc, rec);
+                dirty = true;
+            } else if (fieldsDiffer(localAcc, rec)) {
+                applyFields(localAcc, rec);
+                dirty = true;
+            }
+            byte[] bg = outcome.downloadedBg.get(rec.id);
+            if (bg != null) {
+                if (BackgroundStore.persist(ctx, localAcc.id, bg) && !localAcc.hasBackground) {
+                    localAcc.hasBackground = true;
+                    dirty = true;
+                }
+            } else if (!rec.hasBackground && localAcc.hasBackground) {
+                BackgroundStore.clear(ctx, localAcc.id);
+                localAcc.hasBackground = false;
+                dirty = true;
+            }
+        }
+        try {
+            store.setSyncTombstones(SyncAccount.listToJson(tombstones));
+        } catch (Exception ignored) {
+        }
+        // CK 指纹跟随合并结果（只存指纹不存明文），供下一轮判断本地登录态是否变化
+        JSONObject hashes = new JSONObject();
+        for (SyncAccount rec : outcome.merged) {
+            if (!rec.deleted && rec.ck != null && !rec.ck.isEmpty()) {
+                try {
+                    hashes.put(rec.id,
+                            SyncCrypto.sha256Hex(rec.ck.getBytes(StandardCharsets.UTF_8)));
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        store.setSyncCkHashes(hashes.toString());
+        if (dirty) store.save();
+        if (!removedIds.isEmpty()) host.handleRemovedAccounts(removedIds);
+
+        // CK 导入：走粘贴 CK 的同一条管线写进档案；成功后才推进本地 ckUpdatedAt，失败留待下一轮重试
+        for (String syncId : outcome.importCkIds) {
+            SyncAccount rec = mergedById.get(syncId);
+            Account localAcc = rec != null ? store.findBySyncId(syncId) : null;
+            if (rec == null || localAcc == null || rec.ck == null || rec.ck.isEmpty()) continue;
+            CookieImportHelper.ParseResult parsed = CookieImportHelper.parse(rec.ck);
+            if (parsed.error != null) continue;
+            final long lid = localAcc.id;
+            final long ckTs = rec.ckUpdatedAt;
+            CookieImportHelper.importIntoProfile(lid, parsed.cookies, (imported, error) -> {
+                if (error == null) {
+                    Account a = store.findById(lid);
+                    if (a != null && a.ckUpdatedAt < ckTs) {
+                        a.ckUpdatedAt = ckTs;
+                        store.save();
+                    }
+                }
+            });
+        }
+        host.dataChanged();
+    }
+
+    private static boolean fieldsDiffer(Account a, SyncAccount rec) {
+        return !safe(a.name).equals(rec.name)
+                || !SyncAccount.tagsToString(a.tags).equals(rec.tags)
+                || !safe(a.avatar).equals(rec.avatar)
+                || !safe(a.proxyHome).equals(rec.proxyHome)
+                || !safe(a.proxyOutside).equals(rec.proxyOutside)
+                || !ProxyResolver.normalizeMode(a.proxyMode).equals(rec.proxyMode)
+                || a.hasBackground != rec.hasBackground
+                || a.updatedAt != rec.updatedAt
+                || a.bgUpdatedAt != rec.bgUpdatedAt;
+    }
+
+    private static void applyFields(Account a, SyncAccount rec) {
+        a.name = rec.name;
+        a.tags = SyncAccount.tagsFromString(rec.tags);
+        a.avatar = rec.avatar;
+        a.proxyHome = rec.proxyHome;
+        a.proxyOutside = rec.proxyOutside;
+        a.proxyMode = ProxyResolver.normalizeMode(rec.proxyMode);
+        a.proxy = !rec.proxyHome.isEmpty() ? rec.proxyHome : rec.proxyOutside;
+        a.effectiveProxy = null;
+        a.effectiveSource = "";
+        a.hasBackground = rec.hasBackground;
+        a.updatedAt = rec.updatedAt;
+        a.bgUpdatedAt = rec.bgUpdatedAt;
+    }
+
+    private static void wipeProfile(long accountId) {
+        try {
+            ProfileStore ps = ProfileStore.getInstance();
+            Profile p = ps.getProfile(CookieImportHelper.profileName(accountId));
+            if (p != null) {
+                p.getCookieManager().removeAllCookies(null);
+                p.getCookieManager().flush();
+                p.getWebStorage().deleteAllData();
+            }
+            ps.deleteProfile(CookieImportHelper.profileName(accountId));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static JSONObject parseJsonObject(String raw) {
+        if (raw == null || raw.isEmpty()) return new JSONObject();
+        try {
+            return new JSONObject(raw);
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    private static String safe(String s) {
+        return s == null ? "" : s;
+    }
+
+    private static String describeError(Context ctx, Exception e) {
+        if (e instanceof SyncFailure) return e.getMessage();
+        if (e instanceof SyncHttpClient.HttpStatusException) {
+            int code = ((SyncHttpClient.HttpStatusException) e).code;
+            if (code == 401 || code == 403) return ctx.getString(R.string.err_sync_auth);
+            return ctx.getString(R.string.err_sync_http, code);
+        }
+        return ctx.getString(R.string.err_sync_unreachable);
+    }
+
+    /** 携带已本地化文案的同步失败（口令/文件类问题，与网络层失败区分） */
+    private static final class SyncFailure extends Exception {
+        SyncFailure(String message) {
+            super(message);
+        }
+    }
+}

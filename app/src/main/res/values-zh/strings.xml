@@ -222,6 +222,23 @@
     <string name="gs_sound_sub_off">已关闭 · 回复完成时不发声</string>
     <string name="toast_sound_on">已开启任务完成提示音</string>
     <string name="toast_sound_off">已关闭任务完成提示音</string>
+    <!-- NAS 账号同步 -->
+    <string name="gs_sync_title">账号同步（NAS）</string>
+    <string name="gs_sync_status_off">已关闭 · 账号只保存在本机</string>
+    <string name="gs_sync_status_never">已开启 · 尚未同步过</string>
+    <string name="gs_sync_status_ok">已开启 · 上次同步 %1$s</string>
+    <string name="gs_sync_status_error">同步失败 · %1$s</string>
+    <string name="gs_sync_key_hint">同步口令（同时是 NAS 访问密码）</string>
+    <string name="gs_sync_bases_hint">NAS 地址，多个用逗号分隔</string>
+    <string name="gs_sync_now">立即同步</string>
+    <string name="toast_sync_ok">同步完成</string>
+    <string name="toast_sync_failed">同步失败：%1$s</string>
+    <string name="err_sync_disabled">账号同步未开启</string>
+    <string name="err_sync_no_key">请先设置同步口令</string>
+    <string name="err_sync_unreachable">无法连接 NAS（所有地址都不可达）</string>
+    <string name="err_sync_auth">NAS 认证失败（同步口令不对）</string>
+    <string name="err_sync_bad_file">同步文件解密失败（口令错误或文件损坏）</string>
+    <string name="err_sync_http">NAS 返回错误 HTTP %1$d</string>
     <string name="toast_language_changed">界面语言已更新</string>
     <string name="gs_badge_both">审批 L%d · 任务</string>
     <string name="gs_badge_approve">审批 L%d</string>
