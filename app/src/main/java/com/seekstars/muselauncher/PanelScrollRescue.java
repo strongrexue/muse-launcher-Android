@@ -18,7 +18,7 @@ package com.seekstars.muselauncher;
  * 1. v1 打标保留（无害）：持续监测页面，命中「position:fixed 且面积 ≥ 视口
  *    40% 的弹层，其后代存在真正的滚动容器」时给弹层根打 class
  *    {@code muse-scroll-rescue} 并注入 touch-action: pan-y 样式。打标同时是
- *    守卫的作用域标记。
+ *    守卫/驱动的作用域标记。
  * 2. 手势守卫（v2 新增）：注入时在 document 捕获阶段注册一组监听（页面生命
  *    周期只注册一次）。手势起点（touchstart/pointerdown）落在已打标弹层内的
  *    可滚区域时记为「受保护手势」；其 touchmove/pointermove 在捕获阶段被
@@ -28,6 +28,33 @@ package com.seekstars.muselauncher;
  *    播、不 preventDefault（为 Windows 端同机制预留，安卓无害）。起点不在已
  *    打标弹层内的一切手势/滚轮完全放行，聊天页零干预。
  *
+ * v2 真机复验（debug9）：data-attrs 含 data-scroll-locked，确认 Radix /
+ * react-remove-scroll 滚动锁在场；守卫确实在 document 捕获阶段拦到了 move
+ * （日志「守卫已拦截手势」×3），但面板仍不能手指滚动。⇒ 取消发生在更上游
+ * （window 捕获阶段的页面监听先行 preventDefault），或页面在 touchstart 上
+ * 就已取消手势；靠「放行/拦截传播」救不回来。而同一容器程序设 scrollTop
+ * 多次实测可完整滚动（0→120）——JS 直接驱动 scrollTop 是通的。
+ *
+ * 对策 v3（在 v1 打标 + v2 守卫之上再加驱动层）：不再试图释放手势，改为
+ * 我们自己驱动滚动。在 window 捕获阶段（传播路径最上游）注册
+ * touchstart/touchmove/touchend/touchcancel 与 wheel：
+ * - touchstart：手势落在已打标弹层的真滚动容器内才登记（identifier →
+ *   容器/起点/起始 scrollTop/速度样本），未命中完全不干预；任一新
+ *   touchstart 先停掉正在进行的惯性。
+ * - touchmove：累计位移 ≤ 8px 阈值前完全原样（不 preventDefault、不挡传
+ *   播，点击/轻触不受影响）；越过阈值进入驱动态，每帧按
+ *   scrollTop = 起始 scrollTop + (startY - currentY) 直接设值（夹紧到
+ *   [0, scrollHeight - clientHeight]），并对事件 preventDefault +
+ *   stopPropagation + stopImmediatePropagation，页面 JS 不再收到 move。
+ * - touchend/cancel：驱动态且末速度（最近 ~100ms 样本）足够时按速度做惯
+ *   性滚动：requestAnimationFrame 逐帧 scrollTop += v*dt、v 每帧 *0.95
+ *   衰减，碰到边界或新 touchstart 立即停。
+ * - wheel（为 Windows 同步预埋，安卓无害）：window 捕获，目标命中弹层真
+ *   滚动容器且能沿 deltaY 方向滚时 scrollTop += deltaY（deltaMode 行/页
+ *   换算到像素）并 preventDefault + 挡传播；到边界或未命中完全放行。
+ * 作用域红线不变：一切驱动只发生在已打标弹层的真滚动容器内；把手区（弹层
+ * 内但不在滚动容器内）不驱动，面板拖拽关闭仍归页面自己。
+ *
  * React 重渲染可能抹掉 class 或样式元素：MutationObserver 防抖重扫，命中即
  * 补打/补注（幂等：已打标且样式在场则跳过，不重复上报）。
  *
@@ -36,7 +63,9 @@ package com.seekstars.muselauncher;
  * 存入 window.__museScrollRescueLog 供探针读取。回传内容：每次新打标一行
  * （弹层/容器 class、打标前三处 computed touch-action、弹层根及祖先链上的
  * data-* 属性名清单，帮助确认手势库）；守卫真正拦截到 move 事件时回传一行
- * 「守卫已拦截手势（页面 JS 未收到 move）」，同一页面最多报 3 次。
+ * 「守卫已拦截手势（页面 JS 未收到 move）」，同一页面最多报 3 次；v3 驱动
+ * 首次真正接管一次手势（越过 8px 阈值）时回传一行「驱动已接管手势滚动」，
+ * 同样最多报 3 次，惯性不另报。
  */
 public final class PanelScrollRescue {
 
@@ -180,6 +209,111 @@ public final class PanelScrollRescue {
                 + "document.addEventListener('pointerup',onEndPtr,true);"
                 + "document.addEventListener('pointercancel',onEndPtr,true);"
                 + "document.addEventListener('wheel',onWheelGuard,{capture:true,passive:false});"
+                + "}catch(e){}"
+                // ---- v3 手动滚动驱动（window 捕获，传播路径最上游） ----
+                + "function nowMs(){try{"
+                + "return (window.performance&&performance.now)?performance.now():Date.now();"
+                + "}catch(e){return Date.now();}}"
+                + "var DRIVE_PX=8;"
+                + "var drvTouch={},driveReports=0;"
+                + "function driveReport(){"
+                + "if(driveReports>=3)return;"
+                + "driveReports++;"
+                + "report('驱动已接管手势滚动');}"
+                + "var fling=null,flingRaf=0;"
+                + "function stopFling(){"
+                + "fling=null;"
+                + "if(flingRaf){try{cancelAnimationFrame(flingRaf);}catch(e){}flingRaf=0;}}"
+                + "function flingStep(ts){"
+                + "flingRaf=0;"
+                + "if(!fling)return;"
+                + "var f=fling;"
+                + "var dt=ts-f.last;f.last=ts;"
+                + "if(dt>0){"
+                + "if(dt>50)dt=50;"
+                + "var sc=f.sc;"
+                + "var max=sc.scrollHeight-sc.clientHeight;"
+                + "var nt=sc.scrollTop+f.v*dt;"
+                + "if(nt<=0){sc.scrollTop=0;fling=null;return;}"
+                + "if(nt>=max){sc.scrollTop=max;fling=null;return;}"
+                + "sc.scrollTop=nt;"
+                + "f.v*=0.95;"
+                + "if(Math.abs(f.v)<0.02){fling=null;return;}}"
+                + "flingRaf=requestAnimationFrame(flingStep);}"
+                + "function startFling(sc,v){"
+                + "stopFling();"
+                + "fling={sc:sc,v:v,last:nowMs()};"
+                + "flingRaf=requestAnimationFrame(flingStep);}"
+                + "function onDriveStart(e){"
+                // 任一新 touchstart 先停惯性（我们自己的动画，不碰页面状态）
+                + "stopFling();"
+                + "try{"
+                + "var ts=e.changedTouches||[];"
+                + "for(var i=0;i<ts.length;i++){var t=ts[i];"
+                + "var sc=findRescueScroller(t.target||e.target);"
+                + "if(sc)drvTouch[t.identifier]={sc:sc,startY:t.clientY,"
+                + "startTop:sc.scrollTop,samples:[{t:nowMs(),y:t.clientY}],driving:false};}"
+                + "}catch(err){}}"
+                + "function onDriveMove(e){try{"
+                + "var ts=e.changedTouches||[];"
+                + "for(var i=0;i<ts.length;i++){var t=ts[i];"
+                + "var g=drvTouch[t.identifier];"
+                + "if(!g)continue;"
+                + "var now=nowMs();"
+                + "g.samples.push({t:now,y:t.clientY});"
+                + "while(g.samples.length>2&&now-g.samples[0].t>100)g.samples.shift();"
+                + "var dy=g.startY-t.clientY;"
+                + "if(!g.driving){"
+                + "if(Math.abs(dy)>DRIVE_PX){g.driving=true;driveReport();}"
+                + "else continue;}"
+                // 驱动态：直接按位移设 scrollTop，并把事件从页面 JS 手里收走
+                + "var sc=g.sc;"
+                + "var max=sc.scrollHeight-sc.clientHeight;"
+                + "var nt=g.startTop+dy;"
+                + "if(nt<0)nt=0;else if(nt>max)nt=max;"
+                + "if(nt!==sc.scrollTop)sc.scrollTop=nt;"
+                + "e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();"
+                + "return;}"
+                + "}catch(err){}}"
+                + "function onDriveEnd(e){try{"
+                + "var ts=e.changedTouches||[];"
+                + "for(var i=0;i<ts.length;i++){var t=ts[i];"
+                + "var g=drvTouch[t.identifier];"
+                + "if(!g)continue;"
+                + "delete drvTouch[t.identifier];"
+                + "if(!g.driving)continue;"
+                + "var now=nowMs();"
+                + "g.samples.push({t:now,y:t.clientY});"
+                + "var s=g.samples;"
+                + "while(s.length>1&&now-s[0].t>100)s.shift();"
+                + "if(s.length<2)continue;"
+                + "var first=s[0],last=s[s.length-1];"
+                + "var dt=last.t-first.t;"
+                + "if(dt<=0)continue;"
+                + "var v=(first.y-last.y)/dt;"
+                + "if(Math.abs(v)>0.15&&canScrollY(g.sc,v))startFling(g.sc,v);}"
+                + "}catch(err){}}"
+                + "function onDriveWheel(e){try{"
+                + "var sc=findRescueScroller(e.target);"
+                + "if(!sc)return;"
+                + "var dy=e.deltaY||0;"
+                + "var dm=e.deltaMode||0;"
+                + "if(dm===1)dy*=16;else if(dm===2)dy*=sc.clientHeight;"
+                + "if(!dy)return;"
+                // 到边界完全放行：页面自己的边界行为（如链式滚动）不归我们管
+                + "if(!canScrollY(sc,dy))return;"
+                + "var max=sc.scrollHeight-sc.clientHeight;"
+                + "var nt=sc.scrollTop+dy;"
+                + "if(nt<0)nt=0;else if(nt>max)nt=max;"
+                + "sc.scrollTop=nt;"
+                + "e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();"
+                + "}catch(err){}}"
+                + "try{"
+                + "window.addEventListener('touchstart',onDriveStart,{capture:true,passive:true});"
+                + "window.addEventListener('touchmove',onDriveMove,{capture:true,passive:false});"
+                + "window.addEventListener('touchend',onDriveEnd,{capture:true,passive:true});"
+                + "window.addEventListener('touchcancel',onDriveEnd,{capture:true,passive:true});"
+                + "window.addEventListener('wheel',onDriveWheel,{capture:true,passive:false});"
                 + "}catch(e){}"
                 + "var timer=null;"
                 + "function schedule(){"

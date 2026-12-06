@@ -56,4 +56,40 @@ public class PanelScrollRescueTest {
         assertTrue(s.contains("守卫已拦截手势（页面 JS 未收到 move）"));
         assertTrue(s.contains("guardReports>=3"));
     }
+
+    @Test
+    public void script_containsManualDriveWiring() {
+        String s = PanelScrollRescue.buildRescueScript();
+        // v3 驱动状态机落点
+        assertTrue(s.contains("onDriveStart"));
+        assertTrue(s.contains("onDriveMove"));
+        assertTrue(s.contains("onDriveEnd"));
+        assertTrue(s.contains("onDriveWheel"));
+        assertTrue(s.contains("drvTouch"));
+        assertTrue(s.contains("DRIVE_PX=8"));
+        // window 捕获阶段注册（传播路径最上游）；start/end 尽量 passive、move/wheel 必须 non-passive
+        assertTrue(s.contains("window.addEventListener('touchstart',onDriveStart,{capture:true,passive:true})"));
+        assertTrue(s.contains("window.addEventListener('touchmove',onDriveMove,{capture:true,passive:false})"));
+        assertTrue(s.contains("window.addEventListener('touchend',onDriveEnd,{capture:true,passive:true})"));
+        assertTrue(s.contains("window.addEventListener('touchcancel',onDriveEnd,{capture:true,passive:true})"));
+        assertTrue(s.contains("window.addEventListener('wheel',onDriveWheel,{capture:true,passive:false})"));
+        // 驱动本体：按位移直接设 scrollTop + 夹紧边界
+        assertTrue(s.contains("startTop:sc.scrollTop"));
+        assertTrue(s.contains("var nt=g.startTop+dy"));
+        assertTrue(s.contains("if(nt<0)nt=0;else if(nt>max)nt=max"));
+        // 惯性：rAF 逐帧 + *0.95 衰减 + 可停
+        assertTrue(s.contains("startFling"));
+        assertTrue(s.contains("flingStep"));
+        assertTrue(s.contains("stopFling"));
+        assertTrue(s.contains("requestAnimationFrame(flingStep)"));
+        assertTrue(s.contains("f.v*=0.95"));
+        // 滚轮驱动：deltaMode 行/页换算像素
+        assertTrue(s.contains("deltaMode"));
+        assertTrue(s.contains("if(dm===1)dy*=16;else if(dm===2)dy*=sc.clientHeight"));
+        // 驱动态允许 preventDefault（v2 守卫不许、v3 驱动必须有，别误删）
+        assertTrue(s.contains("e.preventDefault()"));
+        // DIAG 驱动接管回传（节流文案）
+        assertTrue(s.contains("驱动已接管手势滚动"));
+        assertTrue(s.contains("driveReports>=3"));
+    }
 }
