@@ -109,9 +109,9 @@ public class CharmBlobAssemblerTest {
     @Test
     public void assemble_overshootAndBadBeginRejected() {
         CharmBlobAssembler a = new CharmBlobAssembler();
-        // mime 非 video、size 超 8MB、size 非正 → begin 拒绝
+        // mime 非 video/image、size 超 8MB、size 非正 → begin 拒绝
         assertFalse(a.begin(1L, CharmBlobAssembler.parseBlobBegin(
-                beginJson("t3", "空闲中", "image/png", 10)), 0L));
+                beginJson("t3", "空闲中", "text/plain", 10)), 0L));
         assertFalse(a.begin(1L, CharmBlobAssembler.parseBlobBegin(
                 beginJson("t3", "空闲中", "video/mp4", CharmBlobAssembler.MAX_BLOB_BYTES + 1)), 0L));
         assertFalse(a.begin(1L, CharmBlobAssembler.parseBlobBegin(
@@ -145,6 +145,66 @@ public class CharmBlobAssemblerTest {
                 beginJson("new", "空闲中", "video/mp4", 3)), 31_000L));
         assertEquals(1, a.activeSessions());
         assertNull(a.end(CharmBlobAssembler.parseBlobEnd(endJson("old"))));
+    }
+
+    // ---------- debug20：图片闸门 / reject 事件 / 扩展名映射 ----------
+
+    @Test
+    public void assemble_imageBlobAccepted() {
+        CharmBlobAssembler a = new CharmBlobAssembler();
+        assertTrue(a.begin(2L, CharmBlobAssembler.parseBlobBegin(
+                beginJson("ti", "空闲中", "image/webp", 5)), 0L));
+        assertTrue(a.chunk(CharmBlobAssembler.parseBlobChunk(chunkJson("ti", 0, bytes("GIF89")))));
+        CharmBlobAssembler.Assembled done = a.end(CharmBlobAssembler.parseBlobEnd(endJson("ti")));
+        assertNotNull(done);
+        assertEquals("image/webp", done.mime);
+        assertArrayEquals(bytes("GIF89"), done.data);
+        assertEquals("空闲中.webp", CharmBlobAssembler.fileNameFor(done.status, done.mime));
+    }
+
+    @Test
+    public void parseBlobReject_validAndInvalid() {
+        CharmBlobAssembler.RejectInfo r = CharmBlobAssembler.parseBlobReject(
+                "{\"__museCharm\":true,\"kind\":\"blobReject\",\"status\":\"空闲中\",\"reason\":\"type\"}");
+        assertNotNull(r);
+        assertEquals("空闲中", r.status);
+        assertEquals("type", r.reason);
+        // kind 不对、字段缺失、垃圾输入 → null
+        assertNull(CharmBlobAssembler.parseBlobReject(endJson("b1x")));
+        assertNull(CharmBlobAssembler.parseBlobReject(
+                "{\"__museCharm\":true,\"kind\":\"blobReject\",\"status\":\"\",\"reason\":\"type\"}"));
+        assertNull(CharmBlobAssembler.parseBlobReject(
+                "{\"__museCharm\":true,\"kind\":\"blobReject\",\"status\":\"空闲中\"}"));
+        assertNull(CharmBlobAssembler.parseBlobReject("not json"));
+        assertNull(CharmBlobAssembler.parseBlobReject(null));
+    }
+
+    @Test
+    public void extensionForMime_fullMapping() {
+        assertEquals("mp4", CharmBlobAssembler.extensionForMime("video/mp4"));
+        assertEquals("webm", CharmBlobAssembler.extensionForMime("video/webm"));
+        assertEquals("gif", CharmBlobAssembler.extensionForMime("image/gif"));
+        assertEquals("webp", CharmBlobAssembler.extensionForMime("image/webp"));
+        assertEquals("png", CharmBlobAssembler.extensionForMime("image/png"));
+        assertEquals("jpg", CharmBlobAssembler.extensionForMime("image/jpeg"));
+        assertEquals("jpg", CharmBlobAssembler.extensionForMime("image/jpg"));
+        assertEquals("mp4", CharmBlobAssembler.extensionForMime(""));
+        assertEquals("mp4", CharmBlobAssembler.extensionForMime(null));
+        assertEquals("空闲中.gif", CharmBlobAssembler.fileNameFor("空闲中", "image/gif"));
+        assertEquals("空闲中.png", CharmBlobAssembler.fileNameFor("空闲中", "image/png"));
+    }
+
+    @Test
+    public void isImagePath_byExtension() {
+        assertTrue(CharmBlobAssembler.isImagePath("/data/charm/1/空闲中.webp"));
+        assertTrue(CharmBlobAssembler.isImagePath("/data/charm/1/x.GIF"));
+        assertTrue(CharmBlobAssembler.isImagePath("/data/charm/1/x.jpg"));
+        assertTrue(CharmBlobAssembler.isImagePath("/data/charm/1/x.jpeg"));
+        assertTrue(CharmBlobAssembler.isImagePath("/data/charm/1/x.png"));
+        assertFalse(CharmBlobAssembler.isImagePath("/data/charm/1/努力工作中.mp4"));
+        assertFalse(CharmBlobAssembler.isImagePath("/data/charm/1/x.webm"));
+        assertFalse(CharmBlobAssembler.isImagePath(null));
+        assertFalse(CharmBlobAssembler.isImagePath(""));
     }
 
     // ---------- 文件名 ----------

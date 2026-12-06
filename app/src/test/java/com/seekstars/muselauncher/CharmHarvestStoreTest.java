@@ -324,6 +324,144 @@ public class CharmHarvestStoreTest {
         assertEquals("blob:https://muse.ai/v3", w.blobRef);
     }
 
+    // ---------- debug20：image 槽保优 / imageBlobRef / poster 保 https ----------
+
+    @Test
+    public void report_blobImageDoesNotOverwriteHttpsImage_landsInImageBlobRef() {
+        CharmHarvestStore store = new CharmHarvestStore(new FakeKv());
+        // 先采到 https 静态图（真机空闲态第一帧）
+        store.reportHarvest(1L, CharmHarvestStore.parseHarvestJson(
+                harvestJson2("PMO", "空闲中", "",
+                        "https://muse.ai/images/avatars/hatch.jpg", "", "[]")), 1L);
+        // 随后 IMG 的 src 换成 blob 动图 → https 图必须保留，blob 只进 imageBlobRef
+        store.reportHarvest(1L, CharmHarvestStore.parseHarvestJson(
+                harvestJson2("PMO", "空闲中", "", "blob:https://muse.ai/anim1", "", "[]")), 2L);
+        CharmHarvestStore.MediaEntry e = store.load(1L).byStatus.get("空闲中");
+        assertNotNull(e);
+        assertEquals("https://muse.ai/images/avatars/hatch.jpg", e.image);
+        assertEquals("blob:https://muse.ai/anim1", e.imageBlobRef);
+        // 新 blob 再来 → imageBlobRef 更新为最新，https 图仍在
+        store.reportHarvest(1L, CharmHarvestStore.parseHarvestJson(
+                harvestJson2("PMO", "空闲中", "", "blob:https://muse.ai/anim2", "", "[]")), 3L);
+        e = store.load(1L).byStatus.get("空闲中");
+        assertEquals("https://muse.ai/images/avatars/hatch.jpg", e.image);
+        assertEquals("blob:https://muse.ai/anim2", e.imageBlobRef);
+        // https 图更新（新地址）→ 换图且 imageBlobRef 清空
+        store.reportHarvest(1L, CharmHarvestStore.parseHarvestJson(
+                harvestJson2("PMO", "空闲中", "",
+                        "https://muse.ai/images/avatars/hatch2.jpg", "", "[]")), 4L);
+        e = store.load(1L).byStatus.get("空闲中");
+        assertEquals("https://muse.ai/images/avatars/hatch2.jpg", e.image);
+        assertEquals("", e.imageBlobRef);
+    }
+
+    @Test
+    public void load_legacyBlobInImageSlotMovedToImageBlobRef() {
+        FakeKv kv = new FakeKv();
+        kv.putString(CharmHarvestStore.keyFor(11L),
+                "{\"name\":\"PMO\",\"updatedAt\":5,\"byStatus\":{"
+                        + "\"空闲中\":{\"video\":\"\",\"blobRef\":\"\","
+                        + "\"image\":\"blob:https://muse.ai/legacy-anim\","
+                        + "\"poster\":\"\",\"candidates\":[],\"localPath\":\"\"}}}");
+        CharmHarvestStore.MediaEntry e =
+                new CharmHarvestStore(kv).load(11L).byStatus.get("空闲中");
+        assertNotNull(e);
+        assertEquals("", e.image);
+        assertEquals("blob:https://muse.ai/legacy-anim", e.imageBlobRef);
+    }
+
+    @Test
+    public void report_posterKeepsHttpsAgainstBlobAndEmpty() {
+        CharmHarvestStore store = new CharmHarvestStore(new FakeKv());
+        store.reportHarvest(1L, CharmHarvestStore.parseHarvestJson(
+                harvestJson2("PMO", "空闲中", "blob:https://muse.ai/v", "",
+                        "https://cdn/poster.jpg", "[]")), 1L);
+        // 后续快照 poster 是 blob → 不得冲掉 https poster
+        store.reportHarvest(1L, CharmHarvestStore.parseHarvestJson(
+                harvestJson2("PMO", "空闲中", "blob:https://muse.ai/v", "",
+                        "blob:https://muse.ai/p", "[]")), 2L);
+        assertEquals("https://cdn/poster.jpg",
+                store.load(1L).byStatus.get("空闲中").poster);
+        // 空 poster 同样不覆盖；新的 https poster 才换
+        store.reportHarvest(1L, CharmHarvestStore.parseHarvestJson(
+                harvestJson2("PMO", "空闲中", "blob:https://muse.ai/v", "", "", "[]")), 3L);
+        assertEquals("https://cdn/poster.jpg",
+                store.load(1L).byStatus.get("空闲中").poster);
+        store.reportHarvest(1L, CharmHarvestStore.parseHarvestJson(
+                harvestJson2("PMO", "空闲中", "blob:https://muse.ai/v", "",
+                        "https://cdn/poster2.jpg", "[]")), 4L);
+        assertEquals("https://cdn/poster2.jpg",
+                store.load(1L).byStatus.get("空闲中").poster);
+    }
+
+    @Test
+    public void needsBlobFetch_debug20ImageSlotAndDisplayableMedia() {
+        // 只有 imageBlobRef（空闲态动图在 IMG 槽）→ 需要回传
+        assertTrue(CharmHarvestStore.needsBlobFetch(new CharmHarvestStore.MediaEntry(
+                "", "", "", "blob:https://muse.ai/anim", "", null, "")));
+        // 有 video blobRef 但已有 https 静态图可显 → 不触发（静态图先顶上）
+        assertFalse(CharmHarvestStore.needsBlobFetch(new CharmHarvestStore.MediaEntry(
+                "", "blob:https://muse.ai/v", "https://cdn/still.jpg", "", "", null, "")));
+        // 有 imageBlobRef 但已有 https poster 可显 → 不触发
+        assertFalse(CharmHarvestStore.needsBlobFetch(new CharmHarvestStore.MediaEntry(
+                "", "", "", "blob:https://muse.ai/anim", "https://cdn/p.jpg", null, "")));
+        // imageBlobRef + 已落盘 → 不触发
+        assertFalse(CharmHarvestStore.needsBlobFetch(new CharmHarvestStore.MediaEntry(
+                "", "", "", "blob:https://muse.ai/anim", "", null, "/data/charm/空闲中.webp")));
+    }
+
+    @Test
+    public void blobCooldownKey_changesWithBlobRefs() {
+        CharmHarvestStore.MediaEntry e1 = new CharmHarvestStore.MediaEntry(
+                "", "blob:https://muse.ai/v1", "", "", "", null, "");
+        CharmHarvestStore.MediaEntry e1Copy = new CharmHarvestStore.MediaEntry(
+                "", "blob:https://muse.ai/v1", "", "", "", null, "");
+        CharmHarvestStore.MediaEntry e2 = new CharmHarvestStore.MediaEntry(
+                "", "blob:https://muse.ai/v2", "", "", "", null, "");
+        CharmHarvestStore.MediaEntry eImg = new CharmHarvestStore.MediaEntry(
+                "", "", "", "blob:https://muse.ai/a1", "", null, "");
+        String k1 = CharmHarvestStore.blobCooldownKey(5L, "空闲中", e1);
+        // 同一组 ref → 同键（冷却生效）
+        assertEquals(k1, CharmHarvestStore.blobCooldownKey(5L, "空闲中", e1Copy));
+        // video blobRef 变了 → 新键（可立即再请求，防饥饿）
+        assertFalse(k1.equals(CharmHarvestStore.blobCooldownKey(5L, "空闲中", e2)));
+        // imageBlobRef 不同 → 键也不同；账号/状态不同 → 键不同；null 条目不炸
+        assertFalse(k1.equals(CharmHarvestStore.blobCooldownKey(5L, "空闲中", eImg)));
+        assertFalse(k1.equals(CharmHarvestStore.blobCooldownKey(6L, "空闲中", e1)));
+        assertFalse(k1.equals(CharmHarvestStore.blobCooldownKey(5L, "工作中", e1)));
+        assertEquals("5|空闲中||", CharmHarvestStore.blobCooldownKey(5L, "空闲中", null));
+    }
+
+    @Test
+    public void parseHarvest_tapFieldsAndTapStep() {
+        CharmHarvestStore.ParsedHarvest ev = CharmHarvestStore.parseHarvestJson(
+                "{\"__museCharm\":true,\"kind\":\"harvest\",\"name\":\"PMO\","
+                        + "\"statusText\":\"空闲中\",\"videoSrc\":\"\",\"imageSrc\":\"\","
+                        + "\"poster\":\"\",\"candidates\":[],\"nativeCard\":true,"
+                        + "\"tapHref\":\"/approvals\","
+                        + "\"tapInfo\":\"BUTTON|status-avatar-btn|审批\","
+                        + "\"url\":\"https://muse.ai/\"}");
+        assertNotNull(ev);
+        assertEquals("/approvals", ev.tapHref);
+        assertEquals("BUTTON|status-avatar-btn|审批", ev.tapInfo);
+
+        CharmHarvestStore.ParsedTapStep st = CharmHarvestStore.parseTapStepJson(
+                "{\"__museCharm\":true,\"kind\":\"tapStep\",\"step\":2,\"ok\":true,"
+                        + "\"detail\":\"BUTTON|tab|审批\"}");
+        assertNotNull(st);
+        assertEquals(2, st.step);
+        assertTrue(st.ok);
+        assertEquals("BUTTON|tab|审批", st.detail);
+        // step/ok 类型不对或 kind 不对 → 拒绝
+        assertNull(CharmHarvestStore.parseTapStepJson(
+                "{\"__museCharm\":true,\"kind\":\"tapStep\",\"step\":\"2\",\"ok\":true}"));
+        assertNull(CharmHarvestStore.parseTapStepJson(
+                "{\"__museCharm\":true,\"kind\":\"tapStep\",\"step\":1}"));
+        assertNull(CharmHarvestStore.parseTapStepJson(
+                "{\"__museCharm\":true,\"kind\":\"harvest\",\"step\":1,\"ok\":true}"));
+        assertNull(CharmHarvestStore.parseTapStepJson(null));
+    }
+
     @Test
     public void load_legacySrcFieldClassifiedIntoSlots() {
         FakeKv kv = new FakeKv();

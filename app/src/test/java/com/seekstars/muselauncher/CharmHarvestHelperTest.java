@@ -83,7 +83,8 @@ public class CharmHarvestHelperTest {
         assertTrue(s.contains("requestBlob: requestBlob"));
         assertTrue(s.contains("lastBlobByStatus[texts.status] = videoSrc"));
         assertTrue(s.contains("sentBlobRefs[ref]"));
-        assertTrue(s.contains("type.indexOf('video/') !== 0"));
+        // debug20：闸门扩到 image/*（空闲态动图在 IMG 槽里）
+        assertTrue(s.contains("type.indexOf('video/') !== 0 && type.indexOf('image/') !== 0"));
         assertTrue(s.contains("blob.size > MAX_BLOB_BYTES"));
         assertTrue(s.contains("var MAX_BLOB_BYTES = 8 * 1024 * 1024"));
         // 分片：9216 原始字节 → base64 恰 12288 字符（12KB），begin/chunk/end 三段
@@ -94,6 +95,47 @@ public class CharmHarvestHelperTest {
         assertTrue(s.contains("kind: 'blobBegin'"));
         assertTrue(s.contains("kind: 'blobChunk'"));
         assertTrue(s.contains("kind: 'blobEnd'"));
+    }
+
+    @Test
+    public void script_blobFallbackImageSlotAndRejectEvent() {
+        String s = CharmHarvestHelper.buildStartScript();
+        // image 槽的 blob 也记账，requestBlob 双槽查找（video 优先）
+        assertTrue(s.contains("lastImgBlobByStatus[texts.status] = imageSrc"));
+        assertTrue(s.contains("lastBlobByStatus[status] || lastImgBlobByStatus[status]"));
+        // 失败不再静默：reject 事件带 reason（fetch/type/size），且失败摘除已传标记可重试
+        assertTrue(s.contains("sendBridge('onBlobReject'"));
+        assertTrue(s.contains("kind: 'blobReject'"));
+        assertTrue(s.contains("emitReject(status, 'fetch')"));
+        assertTrue(s.contains("throw { r: 'type' }"));
+        assertTrue(s.contains("throw { r: 'size' }"));
+        assertTrue(s.contains("delete sentBlobRefs[ref]"));
+    }
+
+    @Test
+    public void script_emitsTapIdentificationFields() {
+        String s = CharmHarvestHelper.buildStartScript();
+        // 可点击祖先识别信息随快照上报（仅日志用途，不跳转）
+        assertTrue(s.contains("tapHref: tap.href"));
+        assertTrue(s.contains("tapInfo: tap.info"));
+        assertTrue(s.contains("cls(n).slice(0, 80)"));
+        assertTrue(s.contains(".slice(0, 20)"));
+    }
+
+    @Test
+    public void cardTapScript_stepsAndBridgeReport() {
+        String s = CharmHarvestHelper.buildCardTapScript();
+        // 页内触发：step1点头部头像/状态入口，step2轮询点「审批」/approvals
+        assertTrue(s.contains("[class*=\"status-avatar\"]"));
+        assertTrue(s.contains("[class*=\"avatar\"]"));
+        assertTrue(s.contains("审批"));
+        assertTrue(s.contains("approvals"));
+        assertTrue(s.contains("setInterval"));
+        // 每步经 MuseCharm 桥 onTapStep 回传（kind=tapStep）
+        assertTrue(s.contains("window.MuseCharm.onTapStep"));
+        assertTrue(s.contains("kind: 'tapStep'"));
+        assertTrue(s.contains("report(1,"));
+        assertTrue(s.contains("report(2,"));
     }
 
     @Test

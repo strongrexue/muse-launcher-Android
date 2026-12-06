@@ -20,17 +20,21 @@ import java.util.TreeMap;
  * candidates[]}。本类按账号落盘（KeyValueStore，键 charm_harvest_<accountId>，
  * JSON 串）：name + byStatus{状态文本 → 条目} + updatedAt。
  *
- * 条目结构（debug19 分槽）：{video, blobRef, image, poster, candidates,
- * localPath}——
+ * 条目结构（debug19 分槽，debug20 补 imageBlobRef）：{video, blobRef,
+ * image, imageBlobRef, poster, candidates, localPath}——
  * - video：http(s) 视频地址（blob: 永远不进此槽，原生层播不了）；
  * - blobRef：最近一次 blob: 视频地址，供宿主触发字节回传兜底；
- * - image：IMG 的地址（真机上是可直达的 https 静态图）；
+ * - image：IMG 的 http(s) 地址（真机上先是可直达的 https 静态图）；
+ * - imageBlobRef：最近一次 blob: 图片地址（真机上 IMG 的 src 随后会换成
+ *   blob: 动图，debug19 时它曾把 https 图冲掉、又被 video-only 闸门丢弃，
+ *   是空闲态没媒体的根因）；
  * - localPath：blob 字节回传落盘后的本地文件（{@link CharmBlobAssembler}
- *   组装、MainActivity 写盘后经 setLocalPath 回填）。
+ *   组装、MainActivity 写盘后经 setLocalPath 回填；视频/图片统一记此槽）。
  *
- * 合并是「保优」而非整条覆盖：新快照 video 为 blob:/空而旧条目有 http(s)
- * video 时保留旧 video（新 blob 只更新 blobRef）；image/poster/candidates
- * 同理不被空值覆盖；localPath 跨采集上报保留。
+ * 合并是「保优」而非整条覆盖：video 与 image 同规则——新快照为 blob:/空
+ * 而旧条目有 http(s) 时保留旧 http(s)（新 blob 只更新对应 blobRef 备用
+ * 字段）；poster 同理保 https；candidates 不被空值覆盖；localPath 跨
+ * 采集上报保留。
  *
  * 旧格式兼容：debug18 及更早落盘的条目只有 {src, poster, candidates}，
  * 读取时 src 按类型归槽——以 .jpg/.png/.webp 结尾归 image、blob: 归
@@ -67,26 +71,35 @@ public final class CharmHarvestStore {
         public final String video;
         /** 最近一次 blob: 视频地址（字节回传兜底用） */
         public final String blobRef;
-        /** IMG 的地址（真机为 https 静态图） */
+        /** IMG 的 http(s) 地址（真机为 https 静态图；blob: 不进此槽） */
         public final String image;
+        /** 最近一次 blob: 图片地址（字节回传兜底用，debug20 新增） */
+        public final String imageBlobRef;
         public final String poster;
         public final List<String> candidates;
-        /** blob 字节回传落盘后的本地文件绝对路径（未落盘为空串） */
+        /** blob 字节回传落盘后的本地文件绝对路径（未落盘为空串；视频/图片共用） */
         public final String localPath;
         /** 兼容旧口径：主 src = video 槽 */
         public final String src;
 
-        public MediaEntry(String video, String blobRef, String image, String poster,
-                          List<String> candidates, String localPath) {
+        public MediaEntry(String video, String blobRef, String image, String imageBlobRef,
+                          String poster, List<String> candidates, String localPath) {
             this.video = video == null ? "" : video;
             this.blobRef = blobRef == null ? "" : blobRef;
             this.image = image == null ? "" : image;
+            this.imageBlobRef = imageBlobRef == null ? "" : imageBlobRef;
             this.poster = poster == null ? "" : poster;
             this.candidates = candidates == null
                     ? Collections.emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(candidates));
             this.localPath = localPath == null ? "" : localPath;
             this.src = this.video;
+        }
+
+        /** debug19 六参构造：无 imageBlobRef/tapHref（委托七参，备用字段为空） */
+        public MediaEntry(String video, String blobRef, String image, String poster,
+                          List<String> candidates, String localPath) {
+            this(video, blobRef, image, "", poster, candidates, localPath);
         }
 
         /** 旧三参构造：src 按类型归槽（图片后缀→image、blob:→blobRef、其余→video） */
@@ -133,9 +146,17 @@ public final class CharmHarvestStore {
         public final List<String> candidates;
         public final boolean nativeCard;
         public final String url;
+        /** 最近的 a[href]（仅日志参考；点击是页内开面板，不做网址跳转） */
+        public final String tapHref;
+        /**
+         * 最近可点击祖先的识别信息（debug20，仅日志）：tag|class 前 80 字|
+         * aria-label/文本前 20 字——供真机判读原装卡点的是哪个元素。
+         */
+        public final String tapInfo;
 
         ParsedHarvest(String name, String statusText, String videoSrc, String imageSrc,
-                      String poster, List<String> candidates, boolean nativeCard, String url) {
+                      String poster, List<String> candidates, boolean nativeCard, String url,
+                      String tapHref, String tapInfo) {
             this.name = name;
             this.statusText = statusText;
             this.videoSrc = videoSrc;
@@ -144,6 +165,8 @@ public final class CharmHarvestStore {
             this.candidates = candidates;
             this.nativeCard = nativeCard;
             this.url = url;
+            this.tapHref = tapHref == null ? "" : tapHref;
+            this.tapInfo = tapInfo == null ? "" : tapInfo;
         }
     }
 
@@ -205,7 +228,9 @@ public final class CharmHarvestStore {
                 optStringStrict(obj, "poster"),
                 candidates,
                 Boolean.TRUE.equals(obj.opt("nativeCard")),
-                optStringStrict(obj, "url"));
+                optStringStrict(obj, "url"),
+                optStringStrict(obj, "tapHref"),
+                optStringStrict(obj, "tapInfo"));
     }
 
     public static ParsedActivity parseActivityJson(String json) {
@@ -266,9 +291,10 @@ public final class CharmHarvestStore {
     }
 
     /**
-     * 保优合并：http(s) video 一旦到手不被后续 blob/空快照冲掉（新 blob 只
-     * 更新 blobRef 备用）；image/poster/candidates 不被空值覆盖；localPath
-     * 是落盘成果，跨采集上报保留。
+     * 保优合并：video 与 image 同规则——http(s) 一旦到手不被后续 blob/空
+     * 快照冲掉（新 blob 只更新对应 blobRef/imageBlobRef 备用字段）；poster
+     * 同理保 https（新值是 https 才换，旧值是 https 时 blob/空不覆盖）；
+     * candidates 不被空值覆盖；localPath 是落盘成果，跨采集上报保留。
      */
     static MediaEntry mergeEntry(MediaEntry oldE, ParsedHarvest ev) {
         String evHttpVideo = isHttpUrl(ev.videoSrc) ? ev.videoSrc : "";
@@ -282,14 +308,33 @@ public final class CharmHarvestStore {
             video = oldE != null ? oldE.video : "";
             blobRef = !evBlob.isEmpty() ? evBlob : (oldE != null ? oldE.blobRef : "");
         }
-        String image = !ev.imageSrc.isEmpty() ? ev.imageSrc
-                : (oldE != null ? oldE.image : "");
-        String poster = !ev.poster.isEmpty() ? ev.poster
-                : (oldE != null ? oldE.poster : "");
+        String evHttpImage = isHttpUrl(ev.imageSrc) ? ev.imageSrc : "";
+        String evImageBlob = isBlob(ev.imageSrc) ? ev.imageSrc : "";
+        String image;
+        String imageBlobRef;
+        if (!evHttpImage.isEmpty()) {
+            image = evHttpImage;
+            imageBlobRef = "";
+        } else {
+            image = oldE != null ? oldE.image : "";
+            imageBlobRef = !evImageBlob.isEmpty() ? evImageBlob
+                    : (oldE != null ? oldE.imageBlobRef : "");
+        }
+        String poster;
+        if (isHttpUrl(ev.poster)) {
+            poster = ev.poster;
+        } else if (oldE != null && isHttpUrl(oldE.poster)) {
+            poster = oldE.poster;
+        } else if (!ev.poster.isEmpty()) {
+            poster = ev.poster;
+        } else {
+            poster = oldE != null ? oldE.poster : "";
+        }
         List<String> candidates = !ev.candidates.isEmpty() ? ev.candidates
                 : (oldE != null ? oldE.candidates : Collections.emptyList());
         String localPath = oldE != null ? oldE.localPath : "";
-        return new MediaEntry(video, blobRef, image, poster, candidates, localPath);
+        return new MediaEntry(video, blobRef, image, imageBlobRef,
+                poster, candidates, localPath);
     }
 
     /** blob 字节回传落盘后回填本地路径；状态条目不存在则拒绝（不凭空造条目） */
@@ -303,7 +348,8 @@ public final class CharmHarvestStore {
         if (e == null) return false;
         Map<String, MediaEntry> map = new LinkedHashMap<>(old.byStatus);
         map.put(statusText, new MediaEntry(
-                e.video, e.blobRef, e.image, e.poster, e.candidates, path));
+                e.video, e.blobRef, e.image, e.imageBlobRef,
+                e.poster, e.candidates, path));
         prefs.putString(keyFor(accountId), toJson(new Harvest(old.name, map, old.updatedAt)));
         return true;
     }
@@ -346,6 +392,7 @@ public final class CharmHarvestStore {
         String video = optStringStrict(e, "video");
         String blobRef = optStringStrict(e, "blobRef");
         String image = optStringStrict(e, "image");
+        String imageBlobRef = optStringStrict(e, "imageBlobRef");
         String localPath = optStringStrict(e, "localPath");
         if (e.has("src")) {
             String oldSrc = optStringStrict(e, "src");
@@ -361,7 +408,11 @@ public final class CharmHarvestStore {
             if (blobRef.isEmpty()) blobRef = video;
             video = "";
         }
-        return new MediaEntry(video, blobRef, image,
+        if (isBlob(image)) { // 防御：debug19 落盘的 image 槽可能混进 blob，挪到 imageBlobRef
+            if (imageBlobRef.isEmpty()) imageBlobRef = image;
+            image = "";
+        }
+        return new MediaEntry(video, blobRef, image, imageBlobRef,
                 optStringStrict(e, "poster"), candidates, localPath);
     }
 
@@ -376,6 +427,7 @@ public final class CharmHarvestStore {
                 entry.put("video", e.getValue().video);
                 entry.put("blobRef", e.getValue().blobRef);
                 entry.put("image", e.getValue().image);
+                entry.put("imageBlobRef", e.getValue().imageBlobRef);
                 entry.put("poster", e.getValue().poster);
                 JSONArray arr = new JSONArray();
                 for (String c : e.getValue().candidates) arr.put(c);
@@ -424,6 +476,29 @@ public final class CharmHarvestStore {
         return null;
     }
 
+    /** 悬浮卡点击的步进回传（debug20）：页内触发脚本经桥报 step/ok/detail */
+    public static final class ParsedTapStep {
+        public final int step;
+        public final boolean ok;
+        public final String detail;
+
+        ParsedTapStep(int step, boolean ok, String detail) {
+            this.step = step;
+            this.ok = ok;
+            this.detail = detail == null ? "" : detail;
+        }
+    }
+
+    public static ParsedTapStep parseTapStepJson(String json) {
+        JSONObject obj = parseCharmObject(json, "tapStep");
+        if (obj == null) return null;
+        Object step = obj.opt("step");
+        Object ok = obj.opt("ok");
+        if (!(step instanceof Number) || !(ok instanceof Boolean)) return null;
+        return new ParsedTapStep(((Number) step).intValue(), (Boolean) ok,
+                optStringStrict(obj, "detail"));
+    }
+
     private static PickedMedia firstKeyContaining(Harvest h, String needle) {
         for (Map.Entry<String, MediaEntry> e : h.byStatus.entrySet()) {
             if (e.getKey().contains(needle)) return new PickedMedia(e.getKey(), e.getValue());
@@ -470,18 +545,31 @@ public final class CharmHarvestStore {
     }
 
     /**
-     * 是否需要触发 blob 字节回传：有 blobRef、无任何 http(s) 视频/候选、
-     * 本地尚无落盘文件。
+     * 是否需要触发 blob 字节回传（debug20 防饥饿口径）：video blobRef 与
+     * imageBlobRef 任一存在、本地尚无落盘文件、且无任何 http(s) 可播
+     * （video/candidates）或可显（image/poster）媒体时才触发。
      */
     public static boolean needsBlobFetch(MediaEntry e) {
         if (e == null) return false;
-        if (e.blobRef.isEmpty()) return false;
+        if (e.blobRef.isEmpty() && e.imageBlobRef.isEmpty()) return false;
         if (!e.localPath.isEmpty()) return false;
-        if (isHttpUrl(e.video)) return false;
+        if (isHttpUrl(e.video) || isHttpUrl(e.image) || isHttpUrl(e.poster)) return false;
         for (String c : e.candidates) {
             if (isHttpUrl(c)) return false;
         }
         return true;
+    }
+
+    /**
+     * blob 请求冷却键（debug20）：(账号|状态|video blobRef|image blobRef)
+     * ——blobRef 变了就是新键、可立即再请求（修 debug19「同状态换了新
+     * blobRef 仍被 60 秒冷却饿死」）；同一组 ref 不变时宿主侧仍按 60 秒
+     * 冷却防重复触发。纯函数供单测与 MainActivity 共用。
+     */
+    public static String blobCooldownKey(long accountId, String statusText, MediaEntry e) {
+        return accountId + "|" + (statusText == null ? "" : statusText)
+                + "|" + (e == null ? "" : e.blobRef)
+                + "|" + (e == null ? "" : e.imageBlobRef);
     }
 
     /** 是否有任一可直接用的媒体（本地文件 / http 视频/候选 / poster / image） */

@@ -258,7 +258,7 @@ public class MainActivity extends AppCompatActivity {
     private CharmHarvestStore charmStore;
     private ThreadStatusCardView threadStatusCardView;
     private final Map<Long, CharmHarvestStore.ParsedActivity> threadActivityByAccount = new HashMap<>();
-    /** debug19：blob 字节回传组装器 + 每（账号|状态）最近一次请求时刻（60 秒冷却防重复触发） */
+    /** blob 字节回传组装器 + 每（账号|状态|blobRef 组）最近一次请求时刻（debug20 冷却键含 ref，60 秒防重复触发） */
     private final CharmBlobAssembler charmBlobAssembler = new CharmBlobAssembler();
     private final Map<String, Long> charmBlobRequestedAt = new HashMap<>();
     private boolean taskBoardEnabled;
@@ -4274,16 +4274,36 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** v1.5.20：把原生悬浮状态卡挂到 mainContentArea 顶层（WebView 之上、顶部居中），初始隐藏 */
+    /**
+     * v1.5.20：把原生悬浮状态卡挂到 mainContentArea 顶层（WebView 之上、顶部居中），初始隐藏。
+     * debug20：topMargin 下移到 54dp——页面自带的任务胶囊在顶部居中
+     * （y≈16–48 CSS px），原 6dp 时悬浮卡的状态行正好与它叠印成重影；
+     * 54dp 让整卡（头像+名字+状态行）落在胶囊下方。主会话页原生卡位置
+     * 不受影响（悬浮卡在主会话本就让位不显示）。
+     */
     private void setupThreadStatusCardView() {
         if (!(mainContentArea instanceof FrameLayout)) return;
         ThreadStatusCardView card = new ThreadStatusCardView(this);
+        card.setTapCallback(this::onThreadStatusCardTap);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        lp.topMargin = dp(6);
+        lp.topMargin = dp(54);
         ((FrameLayout) mainContentArea).addView(card, lp);
         threadStatusCardView = card;
+    }
+
+    /**
+     * 悬浮卡点击（debug20）：原装卡点击是在**页内**打开审批面板，不是
+     * 网址跳转——故这里对当前 WebView 执行页内触发脚本（step1 点头部
+     * 头像/状态入口、step2 等面板点「审批」页签），每步结果经 MuseCharm
+     * 桥 onTapStep 回传并打 DiagLog（tap step 前缀），以日志为验收依据。
+     */
+    private void onThreadStatusCardTap() {
+        WebView wv = currentWebView;
+        if (wv == null) return;
+        if (BuildConfig.DIAG) DiagLog.log("CharmCard", "card tap");
+        wv.evaluateJavascript(CharmHarvestHelper.buildCardTapScript(), null);
     }
 
     /**
@@ -4358,7 +4378,8 @@ public class MainActivity extends AppCompatActivity {
             File f = new File(entry.localPath);
             if (f.isFile() && f.length() > 0) {
                 localPath = entry.localPath;
-                mediaKind = "local";
+                // debug20：本地媒体细分——图片文件记 local-img，视频仍记 local
+                mediaKind = CharmBlobAssembler.isImagePath(localPath) ? "local-img" : "local";
             }
         }
         List<String> videoUrls = CharmHarvestStore.playableUrls(entry);
@@ -4390,17 +4411,20 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * blob 字节回传触发判定（主线程调用）：该状态只有 blobRef、无任何
-     * http(s) 视频/候选、本地无落盘文件时，请页面把 blob 字节回传。
-     * 同一（账号|状态）60 秒冷却，避免每次采集上报都重复请求——页面侧
-     * 本身也按 blobRef 去重（只传一次），这里是第二道闸。
+     * blob 字节回传触发判定（主线程调用）：该状态有 blobRef/imageBlobRef、
+     * 无任何 http(s) 可播/可显媒体、本地无落盘文件时，请页面把 blob
+     * 字节回传。冷却键含 blobRef（debug20 防饥饿）：同一组 ref 60 秒内
+     * 不重复请求；页面换了新 blobRef 即视为新键、可立即再请求——修
+     * debug19「同状态首次失败后新 ref 到达仍被冷却饿死」。页面侧对同一
+     * ref 成功只传一次、失败回 reject 事件，这里是第二道闸。
      */
     private void maybeRequestCharmBlob(long accountId, String statusText) {
         if (statusText == null || statusText.isEmpty() || charmStore == null) return;
         CharmHarvestStore.Harvest h = charmStore.load(accountId);
         if (h == null) return;
-        if (!CharmHarvestStore.needsBlobFetch(h.byStatus.get(statusText))) return;
-        String key = accountId + "|" + statusText;
+        CharmHarvestStore.MediaEntry entry = h.byStatus.get(statusText);
+        if (!CharmHarvestStore.needsBlobFetch(entry)) return;
+        String key = CharmHarvestStore.blobCooldownKey(accountId, statusText, entry);
         long now = System.currentTimeMillis();
         Long last = charmBlobRequestedAt.get(key);
         if (last != null && now - last < 60_000L) return;
@@ -4446,7 +4470,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** MuseCharm 桥：接收采集脚本（onHarvest）与活动观察脚本（onActivity）的只读回传 */
+    /** MuseCharm 桥：接收采集脚本（onHarvest）、活动观察脚本（onActivity）、blob 回传（onBlobBegin/Chunk/End/Reject）与卡点击步进（onTapStep）的回传 */
     private final class MuseCharmBridge {
         private final long accountId;
 
@@ -4477,7 +4501,9 @@ public class MainActivity extends AppCompatActivity {
                             + " img=" + truncateForDiag(ev.imageSrc, 80)
                             + " poster=" + truncateForDiag(ev.poster, 80)
                             + " cand=" + cand
-                            + " candidates=" + ev.candidates.size());
+                            + " candidates=" + ev.candidates.size()
+                            + " tap=" + truncateForDiag(ev.tapHref, 60)
+                            + " tapInfo=" + truncateForDiag(ev.tapInfo, 100));
                 }
                 maybeRequestCharmBlob(accountId, ev.statusText);
                 if (accountId == store.getCurrentId()) refreshThreadStatusCard();
@@ -4521,6 +4547,7 @@ public class MainActivity extends AppCompatActivity {
                         if (BuildConfig.DIAG) {
                             DiagLog.log("CharmCard", "blob saved acct=" + done.accountId
                                     + " status=" + done.status
+                                    + " mime=" + done.mime
                                     + " bytes=" + done.data.length);
                         }
                         if (done.accountId == store.getCurrentId()) {
@@ -4529,6 +4556,33 @@ public class MainActivity extends AppCompatActivity {
                     }
                 });
             });
+        }
+
+        /**
+         * blob 回传失败事件（debug20）：页面侧 fetch 失败/类型不符/超限时
+         * 回传，让 DIAG 日志能看到原因，不再像 debug19 那样静默丢弃。
+         */
+        @JavascriptInterface
+        public void onBlobReject(String json) {
+            if (json == null || json.length() > 4096) return;
+            CharmBlobAssembler.RejectInfo info = CharmBlobAssembler.parseBlobReject(json);
+            if (info == null) return;
+            if (BuildConfig.DIAG) {
+                DiagLog.log("CharmCard", "blob rejected acct=" + accountId
+                        + " status=" + info.status + " reason=" + info.reason);
+            }
+        }
+
+        /** 悬浮卡点击的页内触发步进回传（debug20）：每步一行 tap step 日志 */
+        @JavascriptInterface
+        public void onTapStep(String json) {
+            if (json == null || json.length() > 4096) return;
+            CharmHarvestStore.ParsedTapStep ev = CharmHarvestStore.parseTapStepJson(json);
+            if (ev == null) return;
+            if (BuildConfig.DIAG) {
+                DiagLog.log("CharmCard", "tap step" + ev.step
+                        + " ok=" + ev.ok + " detail=" + ev.detail);
+            }
         }
 
         @JavascriptInterface

@@ -3,8 +3,11 @@ package com.seekstars.muselauncher;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.ImageDecoder;
 import android.graphics.Outline;
 import android.graphics.SurfaceTexture;
+import android.graphics.drawable.AnimatedImageDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.MediaPlayer;
 import android.util.LruCache;
@@ -18,6 +21,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -37,11 +41,16 @@ import java.util.concurrent.Executors;
  * {@link CharmHarvestHelper} 在主会话页的只读采集（{@link CharmHarvestStore}
  * 按账号存储），状态由 {@link ThreadActivityProbe} 的活动信号驱动。
  *
- * 触摸完全穿透：本 View 与全部子 View 均不可点击/不可聚焦，
- * onTouchEvent/onInterceptTouchEvent 一律返回 false，事件落到 WebView。
+ * 触摸（debug20 修正）：卡片**自身区域**可点击（原装卡可点、页内开
+ * 审批面板，悬浮卡要能点）——根 View clickable 并经 setTapCallback
+ * 回调宿主（宿主在当前页执行页内触发脚本）；子 View 仍全部不可点击、
+ * onInterceptTouchEvent 返回 false。本 View 是 WRAP_CONTENT， bounds
+ * 之外根本不属于本 View，事件照常落到 WebView，穿透不变。
  *
  * 媒体回退链（宿主按此顺序组装 Model 后传入，本类负责逐级执行）：
- *   1. localPath 本地文件（blob 字节回传落盘的视频，debug19 新增）；
+ *   1. localPath 本地文件（blob 字节回传落盘；debug20 起含图片——
+ *      按扩展名分流：图片走 ImageDecoder（动图 AnimatedImageDrawable
+ *      播放，解码失败退 BitmapFactory 静态首帧），视频走 MediaPlayer）；
  *   2. videoUrls 逐个试播（MediaPlayer + TextureView，循环静音，
  *      onError 换下一个；blob: 地址已在宿主侧过滤掉，不会传进来）；
  *   3. posterUrl 远程图（poster/image 同一路，HttpURLConnection 异步
@@ -57,7 +66,7 @@ public final class ThreadStatusCardView extends LinearLayout {
     public static final class Model {
         public final String name;
         public final String statusText;
-        /** blob 回传落盘的本地视频文件绝对路径（无则为 null/空） */
+        /** blob 回传落盘的本地媒体文件绝对路径（视频或图片，无则为 null/空） */
         public final String localPath;
         public final List<String> videoUrls;
         public final String posterUrl;
@@ -123,17 +132,31 @@ public final class ThreadStatusCardView extends LinearLayout {
     private MediaPlayer player;
     private Surface surface;
     private boolean surfaceReady;
+    /** 正在播放的本地动图（gif/webp），换媒体/隐藏时须 stop */
+    private AnimatedImageDrawable animated;
+    /** 卡片点击回调（宿主注入；null 时点击无动作） */
+    private Runnable tapCallback;
     /** 本轮试播序列：localPath（若有）在首，其后 videoUrls */
     private List<String> sources = Collections.emptyList();
     private int tryIndex;
     private boolean stillShown;
 
+    /** 注入卡片点击回调（宿主在回调里对当前页执行页内审批面板触发脚本） */
+    public void setTapCallback(Runnable r) {
+        this.tapCallback = r;
+    }
+
     public ThreadStatusCardView(Context context) {
         super(context);
         setOrientation(VERTICAL);
         setGravity(android.view.Gravity.CENTER_HORIZONTAL);
-        setClickable(false);
+        // 仅自身区域消费触摸：根 View 可点击，子 View 全部不可点击，
+        // 触摸在子 View 上冒泡到根 View 触发点击；bounds 之外与本 View 无关
+        setClickable(true);
         setFocusable(false);
+        setOnClickListener(v -> {
+            if (tapCallback != null) tapCallback.run();
+        });
         setVisibility(GONE);
 
         float density = context.getResources().getDisplayMetrics().density;
@@ -226,13 +249,8 @@ public final class ThreadStatusCardView extends LinearLayout {
     }
 
     @Override
-    public boolean onTouchEvent(android.view.MotionEvent event) {
-        return false;
-    }
-
-    @Override
     public boolean onInterceptTouchEvent(android.view.MotionEvent event) {
-        return false;
+        return false; // 不拦截：子 View 不消费时事件自然冒泡到根 View 的点击处理
     }
 
     /** 展示/刷新卡片：文案每次都更新；媒体仅在 mediaKey 变化时重载 */
@@ -262,6 +280,7 @@ public final class ThreadStatusCardView extends LinearLayout {
         currentMediaKey = null;
         model = null;
         releasePlayer();
+        stopAnimated();
         if (getVisibility() == VISIBLE) {
             final int gen = generation;
             animate().alpha(0f).setDuration(FADE_MS).withEndAction(() -> {
@@ -277,6 +296,7 @@ public final class ThreadStatusCardView extends LinearLayout {
     public void release() {
         generation++;
         releasePlayer();
+        stopAnimated();
         if (surface != null) {
             surface.release();
             surface = null;
@@ -290,12 +310,14 @@ public final class ThreadStatusCardView extends LinearLayout {
         if (m.darkMode) {
             nameText.setTextColor(0xFFFFFFFF);
             nameText.setShadowLayer(2f, 0f, 1f, 0x80000000);
-            pillBg.setColor(0xB32A2D34);
+            // debug20：胶囊背景提到接近实心——卡下移到任务胶囊下方后压在
+            // 消息内容上，半透明会与正文叠印成重影看不清
+            pillBg.setColor(0xF22A2D34);
             statusPill.setTextColor(0xFFFFFFFF);
         } else {
             nameText.setTextColor(0xFF20242E);
             nameText.setShadowLayer(2f, 0f, 1f, 0x40FFFFFF);
-            pillBg.setColor(0xD9FFFFFF);
+            pillBg.setColor(0xF2FFFFFF);
             statusPill.setTextColor(0xFF20242E);
         }
     }
@@ -304,16 +326,94 @@ public final class ThreadStatusCardView extends LinearLayout {
 
     private void startVideoChain(int gen) {
         releasePlayer();
+        stopAnimated();
+        String lp = model != null ? model.localPath : null;
+        if (lp != null && !lp.isEmpty() && CharmBlobAssembler.isImagePath(lp)) {
+            sources = Collections.emptyList(); // 防 Surface 就绪回调误入视频链
+            tryIndex = 0;
+            loadLocalImage(gen, lp); // 本地图片（动图/静态图）走解码路径，不进 MediaPlayer
+            return;
+        }
         imageView.setVisibility(GONE);
         textureView.setVisibility(VISIBLE);
         List<String> seq = new ArrayList<>();
-        if (model != null && model.localPath != null && !model.localPath.isEmpty()) {
-            seq.add(model.localPath);
+        if (lp != null && !lp.isEmpty()) {
+            seq.add(lp);
         }
         if (model != null) seq.addAll(model.videoUrls);
         sources = seq;
         tryIndex = 0;
         tryNextVideo(gen);
+    }
+
+    // ---------- 本地图片（debug20：空闲态动图落盘后的显示路径） ----------
+
+    private void stopAnimated() {
+        if (animated != null) {
+            try {
+                animated.stop();
+            } catch (Exception ignored) {
+            }
+            animated = null;
+        }
+    }
+
+    /**
+     * 本地图片文件解码显示：ImageDecoder 解码（minSdk 29 恒可用）——
+     * gif/动态 webp 得到 AnimatedImageDrawable 直接开播；静态图得到
+     * BitmapDrawable 照常显示；解码抛错时退 BitmapFactory 静态首帧；
+     * 再失败则继续走远程视频链（不带 localPath）。
+     */
+    private void loadLocalImage(int gen, String path) {
+        imageView.setVisibility(GONE);
+        textureView.setVisibility(GONE);
+        POSTER_EXEC.execute(() -> {
+            Drawable decoded = null;
+            try {
+                decoded = ImageDecoder.decodeDrawable(ImageDecoder.createSource(new File(path)));
+            } catch (Exception ignored) {
+                decoded = null;
+            }
+            Bitmap staticBmp = null;
+            if (decoded == null) {
+                try {
+                    staticBmp = BitmapFactory.decodeFile(path);
+                } catch (Exception ignored) {
+                    staticBmp = null;
+                }
+            }
+            final Drawable d = decoded;
+            final Bitmap bmp = staticBmp;
+            post(() -> {
+                if (gen != generation || model == null) {
+                    if (d instanceof AnimatedImageDrawable) {
+                        try {
+                            ((AnimatedImageDrawable) d).stop();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    return;
+                }
+                if (d != null) {
+                    stillShown = true;
+                    imageView.setImageDrawable(d);
+                    imageView.setVisibility(VISIBLE);
+                    textureView.setVisibility(GONE);
+                    if (d instanceof AnimatedImageDrawable) {
+                        animated = (AnimatedImageDrawable) d;
+                        animated.start();
+                    }
+                } else if (bmp != null) {
+                    applyStill(gen, bmp);
+                } else {
+                    // 本地图彻底解码失败 → 继续远程视频链
+                    sources = model.videoUrls;
+                    tryIndex = 0;
+                    textureView.setVisibility(VISIBLE);
+                    tryNextVideo(gen);
+                }
+            });
+        });
     }
 
     private void tryNextVideo(int gen) {
@@ -397,6 +497,7 @@ public final class ThreadStatusCardView extends LinearLayout {
 
     private void applyStill(int gen, Bitmap bmp) {
         if (gen != generation || bmp == null) return;
+        stopAnimated();
         stillShown = true;
         imageView.setImageBitmap(bmp);
         imageView.setVisibility(VISIBLE);

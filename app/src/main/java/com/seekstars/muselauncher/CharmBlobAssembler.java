@@ -11,15 +11,19 @@ import java.util.Map;
 /**
  * blob 字节回传的宿主侧组装器（纯 Java，可单测）。
  *
- * 页面侧 {@link CharmHarvestHelper} 在宿主请求时把某个状态的 blob 视频
- * 字节经 MuseCharm 桥分片回传：
+ * 页面侧 {@link CharmHarvestHelper} 在宿主请求时把某个状态的 blob
+ * 媒体字节经 MuseCharm 桥分片回传：
  *   onBlobBegin {tid, status, mime, size}
  *   onBlobChunk {tid, seq, b64}（单片 base64 ≤12KB，seq 从 0 连续递增）
  *   onBlobEnd   {tid}
- * 本类按 tid 维护会话：begin 校验 mime 为 video/* 且 0 < size ≤ 8MB；
- * chunk 必须严格按序到达且累计不得超过声明 size，乱序/超限即整会话
- * 丢弃；end 时总字节与声明 size 不一致同样丢弃。会话 30 秒超时自动
- * 清理（在 begin 时顺带 purge），并发会话上限 4 个。
+ *   onBlobReject {status, reason}（页面侧 fetch 失败/类型不符/超限时回，
+ *   debug20 新增，让宿主能打日志而非静默——空闲态动图在 IMG 槽里、
+ *   类型是 image/*，debug19 的 video-only 闸门曾把它静默丢弃）
+ * 本类按 tid 维护会话：begin 校验 mime 为 video/* 或 image/*（debug20
+ * 起扩到图片）且 0 < size ≤ 8MB；chunk 必须严格按序到达且累计不得
+ * 超过声明 size，乱序/超限即整会话丢弃；end 时总字节与声明 size 不
+ * 一致同样丢弃。会话 30 秒超时自动清理（在 begin 时顺带 purge），
+ * 并发会话上限 4 个。
  *
  * 组装成功只产出字节，落盘由 MainActivity 负责（文件名经
  * {@link #fileNameFor} 安全化：状态名只保留字母/数字/CJK 与 ._-，
@@ -64,6 +68,17 @@ public final class CharmBlobAssembler {
 
         EndInfo(String tid) {
             this.tid = tid;
+        }
+    }
+
+    /** 页面侧回传失败事件（debug20）：status + reason（type|size|fetch） */
+    public static final class RejectInfo {
+        public final String status;
+        public final String reason;
+
+        RejectInfo(String status, String reason) {
+            this.status = status;
+            this.reason = reason;
         }
     }
 
@@ -121,6 +136,16 @@ public final class CharmBlobAssembler {
         return new EndInfo(tid);
     }
 
+    /** 解析页面侧 reject 事件：status/reason 任一为空即视为坏消息 */
+    public static RejectInfo parseBlobReject(String json) {
+        JSONObject obj = CharmHarvestStore.parseCharmObject(json, "blobReject");
+        if (obj == null) return null;
+        String status = CharmHarvestStore.optStringStrict(obj, "status");
+        String reason = CharmHarvestStore.optStringStrict(obj, "reason");
+        if (status.isEmpty() || reason.isEmpty()) return null;
+        return new RejectInfo(status, reason);
+    }
+
     // ---------- 会话组装 ----------
 
     private static final class Session {
@@ -146,7 +171,8 @@ public final class CharmBlobAssembler {
     public synchronized boolean begin(long accountId, BeginInfo info, long nowMs) {
         purgeExpired(nowMs);
         if (info == null || info.tid.isEmpty() || info.status.isEmpty()) return false;
-        if (!info.mime.startsWith("video/")) return false;
+        // debug20：闸门扩到图片（空闲态动图是 image/*，video-only 曾把它丢弃）
+        if (!info.mime.startsWith("video/") && !info.mime.startsWith("image/")) return false;
         if (info.size <= 0 || info.size > MAX_BLOB_BYTES) return false;
         if (sessions.containsKey(info.tid)) return false;
         if (sessions.size() >= MAX_SESSIONS) return false;
@@ -210,11 +236,27 @@ public final class CharmBlobAssembler {
         return out.isEmpty() ? "status" : out;
     }
 
+    /** mime → 落盘扩展名（debug20 全映射；未知/视频默认 mp4，webm 优先判） */
     public static String extensionForMime(String mime) {
-        return mime != null && mime.contains("webm") ? "webm" : "mp4";
+        if (mime == null) return "mp4";
+        String m = mime.toLowerCase(java.util.Locale.ROOT);
+        if (m.contains("webm")) return "webm";
+        if (m.contains("gif")) return "gif";
+        if (m.contains("webp")) return "webp";
+        if (m.contains("png")) return "png";
+        if (m.contains("jpeg") || m.contains("jpg")) return "jpg";
+        return "mp4";
     }
 
     public static String fileNameFor(String status, String mime) {
         return sanitizeStatusForFile(status) + "." + extensionForMime(mime);
+    }
+
+    /** 按扩展名判断本地文件是否为图片（供悬浮卡选解码路径与 DIAG media 细分） */
+    public static boolean isImagePath(String path) {
+        if (path == null) return false;
+        String p = path.toLowerCase(java.util.Locale.ROOT);
+        return p.endsWith(".gif") || p.endsWith(".webp") || p.endsWith(".png")
+                || p.endsWith(".jpg") || p.endsWith(".jpeg");
     }
 }
