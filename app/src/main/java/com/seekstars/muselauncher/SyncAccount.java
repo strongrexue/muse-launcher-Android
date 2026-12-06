@@ -13,6 +13,8 @@ import java.util.List;
  * - id 是协议层字符串 id（本地 Account.syncId），不是本地 long id；
  * - tags 在协议里是逗号拼接的字符串（本地是 List），互转在本类完成；
  * - ck / ckUpdatedAt 独立于账号字段合并；bgSha256 / bgUpdatedAt 独立描述背景图；
+ * - avatarSha256 / avatarUpdatedAt 独立描述头像图片（avatar 字段本身只是文字头像，
+ *   图片本体走独立文件 av_<id>.png 传输，与背景图的 bg_<id>.jpg 同机制）；
  * - deleted=true 是删除墓碑：账号本体已删，但记录要留在同步文件里让对端知道。
  *
  * 本类纯 Java（仅 org.json），可单元测试。
@@ -29,6 +31,9 @@ final class SyncAccount {
     boolean hasBackground;
     String bgSha256 = "";
     long bgUpdatedAt;
+    boolean hasAvatar;
+    String avatarSha256 = "";
+    long avatarUpdatedAt;
     String ck = "";
     long ckUpdatedAt;
     long updatedAt;
@@ -52,6 +57,9 @@ final class SyncAccount {
         c.hasBackground = hasBackground;
         c.bgSha256 = bgSha256;
         c.bgUpdatedAt = bgUpdatedAt;
+        c.hasAvatar = hasAvatar;
+        c.avatarSha256 = avatarSha256;
+        c.avatarUpdatedAt = avatarUpdatedAt;
         c.ck = ck;
         c.ckUpdatedAt = ckUpdatedAt;
         c.updatedAt = updatedAt;
@@ -67,7 +75,9 @@ final class SyncAccount {
                 && avatar.equals(o.avatar) && proxyHome.equals(o.proxyHome)
                 && proxyOutside.equals(o.proxyOutside) && proxyMode.equals(o.proxyMode)
                 && hasBackground == o.hasBackground && bgSha256.equals(o.bgSha256)
-                && bgUpdatedAt == o.bgUpdatedAt && ck.equals(o.ck)
+                && bgUpdatedAt == o.bgUpdatedAt
+                && hasAvatar == o.hasAvatar && avatarSha256.equals(o.avatarSha256)
+                && avatarUpdatedAt == o.avatarUpdatedAt && ck.equals(o.ck)
                 && ckUpdatedAt == o.ckUpdatedAt && updatedAt == o.updatedAt
                 && deleted == o.deleted;
     }
@@ -84,6 +94,9 @@ final class SyncAccount {
         o.put("hasBackground", hasBackground);
         o.put("bgSha256", bgSha256);
         o.put("bgUpdatedAt", bgUpdatedAt);
+        o.put("hasAvatar", hasAvatar);
+        o.put("avatarSha256", avatarSha256);
+        o.put("avatarUpdatedAt", avatarUpdatedAt);
         o.put("ck", ck);
         o.put("ckUpdatedAt", ckUpdatedAt);
         o.put("updatedAt", updatedAt);
@@ -106,6 +119,10 @@ final class SyncAccount {
         a.hasBackground = o.optBoolean("hasBackground", false);
         a.bgSha256 = o.optString("bgSha256", "");
         a.bgUpdatedAt = o.optLong("bgUpdatedAt", 0L);
+        // 旧文档没有头像图片字段：opt 默认即「无头像」，向后兼容
+        a.hasAvatar = o.optBoolean("hasAvatar", false);
+        a.avatarSha256 = o.optString("avatarSha256", "");
+        a.avatarUpdatedAt = o.optLong("avatarUpdatedAt", 0L);
         a.ck = o.optString("ck", "");
         a.ckUpdatedAt = o.optLong("ckUpdatedAt", 0L);
         a.updatedAt = o.optLong("updatedAt", 0L);

@@ -522,6 +522,7 @@ public class AccountConfigActivity extends AppCompatActivity {
         // 同步新鲜度盖章：字段以本次保存为准；背景图换/清时背景时间戳一并推进
         account.updatedAt = System.currentTimeMillis();
         if (pendingBgJpeg != null || pendingBgClear) account.bgUpdatedAt = account.updatedAt;
+        if (pendingPng != null || pendingClear) account.avatarUpdatedAt = account.updatedAt;
         if (!store.save()) {
             if (pendingPng != null) {
                 if (previousImage != null) AvatarStore.persist(this, account.id, previousImage);

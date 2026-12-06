@@ -13,6 +13,13 @@ import java.net.UnknownHostException;
 public class SyncHttpClientTest {
 
     @Test
+    public void filePaths_docBgAvatar() {
+        assertEquals("/sync.bin", SyncHttpClient.DOC_PATH);
+        assertEquals("/bg_acc-1.jpg", SyncHttpClient.bgPath("acc-1"));
+        assertEquals("/av_acc-1.png", SyncHttpClient.avPath("acc-1"));
+    }
+
+    @Test
     public void resolveAuthUser_blankFallsBackToProtocolDefault() {
         assertEquals("muse", SyncHttpClient.resolveAuthUser(null));
         assertEquals("muse", SyncHttpClient.resolveAuthUser(""));

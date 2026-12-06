@@ -90,6 +90,7 @@ final class NasSync {
         tomb.proxyOutside = a.proxyOutside;
         tomb.proxyMode = a.proxyMode;
         tomb.ckUpdatedAt = a.ckUpdatedAt;
+        tomb.avatarUpdatedAt = a.avatarUpdatedAt;
         tomb.updatedAt = System.currentTimeMillis();
         tomb.deleted = true;
         List<SyncAccount> list = SyncAccount.listFromJson(store.getSyncTombstones());
@@ -109,6 +110,7 @@ final class NasSync {
             if (a.syncId == null || a.syncId.isEmpty()) a.syncId = "acc-" + a.id;
             a.updatedAt = now;
             if (a.hasBackground && a.bgUpdatedAt == 0) a.bgUpdatedAt = now;
+            if (a.hasImage && a.avatarUpdatedAt == 0) a.avatarUpdatedAt = now;
         }
         store.save();
         store.setSyncStamped(true);
@@ -175,6 +177,7 @@ final class NasSync {
             rec.proxyOutside = a.proxyOutside;
             rec.proxyMode = ProxyResolver.normalizeMode(a.proxyMode);
             rec.bgUpdatedAt = a.bgUpdatedAt;
+            rec.avatarUpdatedAt = a.avatarUpdatedAt;
             rec.ckUpdatedAt = a.ckUpdatedAt;
             rec.updatedAt = a.updatedAt;
             s.rec = rec;
@@ -225,6 +228,7 @@ final class NasSync {
     private static final class SyncOutcome {
         List<SyncAccount> merged;
         Map<String, byte[]> downloadedBg;
+        Map<String, byte[]> downloadedAv;
         Set<String> importCkIds;
         /** 胜出的账号顺序（syncId 列表）；null = 两边都未提供，本地顺序不动 */
         List<String> winnerOrder;
@@ -233,7 +237,7 @@ final class NasSync {
         String dedupNote = "";
     }
 
-    /** 后台线程：补全快照（背景指纹/CK 新鲜度）→ 拉远端 → 合并 → 传背景 → 回写文档 → 下载背景 */
+    /** 后台线程：补全快照（背景/头像指纹、CK 新鲜度）→ 拉远端 → 合并 → 传背景/头像 → 回写文档 → 下载背景/头像 */
     private static SyncOutcome doSync(Context ctx, AccountsStore store, String password,
                                       List<String> bases, String deviceId,
                                       List<LocalSnap> snaps, List<SyncAccount> tombstones,
@@ -241,6 +245,7 @@ final class NasSync {
                                       List<String> localOrder, long localOrderTs) throws Exception {
         long now = System.currentTimeMillis();
         Map<String, byte[]> localBgBytes = new HashMap<>();
+        Map<String, byte[]> localAvBytes = new HashMap<>();
         JSONObject ckHashes = parseJsonObject(store.getSyncCkHashes());
         List<SyncAccount> local = new ArrayList<>();
         for (LocalSnap s : snaps) {
@@ -255,6 +260,16 @@ final class NasSync {
             } else {
                 rec.hasBackground = false;
                 rec.bgSha256 = "";
+            }
+            byte[] av = AvatarStore.savedBytes(ctx, s.localId);
+            // 头像同理以实际文件为准：声称有图但文件不在，按无头像参与合并
+            if (owner != null && owner.hasImage && av != null) {
+                rec.hasAvatar = true;
+                rec.avatarSha256 = SyncCrypto.sha256Hex(av);
+                localAvBytes.put(rec.id, av);
+            } else {
+                rec.hasAvatar = false;
+                rec.avatarSha256 = "";
             }
             String live = liveCk.get(s.localId);
             if (live == null) {
@@ -307,6 +322,13 @@ final class NasSync {
                         session.user, password);
             }
         }
+        for (String id : merged.uploadAvIds) {
+            byte[] bytes = localAvBytes.get(id);
+            if (bytes != null) {
+                SyncHttpClient.put(session.base, SyncHttpClient.avPath(id), bytes,
+                        session.user, password);
+            }
+        }
         if (merged.docChanged || orderResult.docChanged) {
             SyncAccount.Doc out = new SyncAccount.Doc();
             out.deviceId = deviceId;
@@ -319,6 +341,22 @@ final class NasSync {
             SyncHttpClient.put(session.base, SyncHttpClient.DOC_PATH, encrypted,
                     session.user, password);
         }
+        // 远端头像文件清理（尽力而为）：账号已删（墓碑）或头像已被清除（合并结果无头像
+        // 而远端文档曾声明有头像）时删掉 av_ 文件，避免陈旧文件残留被误用；
+        // 失败不拖垮整轮同步——文档字段才是权威，下载按 sha 驱动，残留文件本身无害。
+        Map<String, SyncAccount> remoteById = new HashMap<>();
+        for (SyncAccount rec : remote) remoteById.put(rec.id, rec);
+        for (SyncAccount rec : merged.merged) {
+            SyncAccount remoteRec = remoteById.get(rec.id);
+            boolean stale = rec.deleted
+                    || (!rec.hasAvatar && remoteRec != null && remoteRec.hasAvatar);
+            if (!stale) continue;
+            try {
+                SyncHttpClient.delete(session.base, SyncHttpClient.avPath(rec.id),
+                        session.user, password);
+            } catch (IOException ignored) {
+            }
+        }
         Map<String, byte[]> downloadedBg = new HashMap<>();
         for (String id : merged.downloadBgIds) {
             try {
@@ -329,9 +367,27 @@ final class NasSync {
                 // 背景图拉不到不拖垮整轮同步：本地先保持原状，下一轮按 sha 不一致自动重试
             }
         }
+        Map<String, SyncAccount> mergedById = new HashMap<>();
+        for (SyncAccount rec : merged.merged) mergedById.put(rec.id, rec);
+        Map<String, byte[]> downloadedAv = new HashMap<>();
+        for (String id : merged.downloadAvIds) {
+            try {
+                byte[] bytes = SyncHttpClient.get(session.base,
+                        SyncHttpClient.avPath(id), session.user, password);
+                SyncAccount rec = mergedById.get(id);
+                // 字节与文档声明的指纹一致才算数：损坏/串图按没下到处理，下一轮自动重试
+                if (bytes != null && rec != null
+                        && SyncCrypto.sha256Hex(bytes).equals(rec.avatarSha256)) {
+                    downloadedAv.put(id, bytes);
+                }
+            } catch (IOException ignored) {
+                // 头像拉不到不拖垮整轮同步：本地先保持原状，下一轮自动重试
+            }
+        }
         SyncOutcome outcome = new SyncOutcome();
         outcome.merged = merged.merged;
         outcome.downloadedBg = downloadedBg;
+        outcome.downloadedAv = downloadedAv;
         outcome.importCkIds = merged.importCkIds;
         outcome.winnerOrder = orderResult.winnerOrder;
         outcome.orderUpdatedAt = orderResult.orderUpdatedAt;
@@ -368,6 +424,8 @@ final class NasSync {
                 continue;
             }
             Account localAcc = store.findBySyncId(rec.id);
+            // 改前快照：applyFields 会把 hasImage 覆盖成合并结果，下方清头像文件要按改前状态判定
+            boolean hadImage = localAcc != null && localAcc.hasImage;
             if (localAcc == null) {
                 localAcc = store.addWithSyncId(rec.id, rec.name);
                 applyFields(localAcc, rec);
@@ -386,6 +444,20 @@ final class NasSync {
                 BackgroundStore.clear(ctx, localAcc.id);
                 localAcc.hasBackground = false;
                 dirty = true;
+            }
+            byte[] av = outcome.downloadedAv.get(rec.id);
+            if (av != null) {
+                if (AvatarStore.persist(ctx, localAcc.id, av) && !localAcc.hasImage) {
+                    localAcc.hasImage = true;
+                    dirty = true;
+                }
+            } else if (!rec.hasAvatar && hadImage) {
+                // 合并结果无头像而本地曾有图：清除传播到本机——删本地头像文件并落旗
+                AvatarStore.clear(ctx, localAcc.id);
+                if (localAcc.hasImage) {
+                    localAcc.hasImage = false;
+                    dirty = true;
+                }
             }
         }
         try {
@@ -450,8 +522,10 @@ final class NasSync {
                 || !safe(a.proxyOutside).equals(rec.proxyOutside)
                 || !ProxyResolver.normalizeMode(a.proxyMode).equals(rec.proxyMode)
                 || a.hasBackground != rec.hasBackground
+                || a.hasImage != rec.hasAvatar
                 || a.updatedAt != rec.updatedAt
-                || a.bgUpdatedAt != rec.bgUpdatedAt;
+                || a.bgUpdatedAt != rec.bgUpdatedAt
+                || a.avatarUpdatedAt != rec.avatarUpdatedAt;
     }
 
     private static void applyFields(Account a, SyncAccount rec) {
@@ -465,8 +539,10 @@ final class NasSync {
         a.effectiveProxy = null;
         a.effectiveSource = "";
         a.hasBackground = rec.hasBackground;
+        a.hasImage = rec.hasAvatar;
         a.updatedAt = rec.updatedAt;
         a.bgUpdatedAt = rec.bgUpdatedAt;
+        a.avatarUpdatedAt = rec.avatarUpdatedAt;
     }
 
     private static void wipeProfile(long accountId) {

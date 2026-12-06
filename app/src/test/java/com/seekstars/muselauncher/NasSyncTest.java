@@ -291,6 +291,114 @@ public class NasSyncTest {
     }
 
     @Test
+    public void merge_avatarDirections() {
+        // 本地头像更新 → 上传；远端头像更新 → 下载；sha 相同 → 都不传（与背景同规则）
+        SyncAccount l = rec("a");
+        l.hasAvatar = true;
+        l.avatarSha256 = "aaa";
+        l.avatarUpdatedAt = 200;
+        SyncAccount r = rec("a");
+        r.hasAvatar = true;
+        r.avatarSha256 = "bbb";
+        r.avatarUpdatedAt = 100;
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r)));
+        assertTrue(res.uploadAvIds.contains("a"));
+        assertFalse(res.downloadAvIds.contains("a"));
+        assertEquals("aaa", res.merged.get(0).avatarSha256);
+        assertEquals(200, res.merged.get(0).avatarUpdatedAt);
+
+        SyncMerger.Result res2 = SyncMerger.merge(
+                new ArrayList<>(List.of(r)), new ArrayList<>(List.of(l)));
+        assertTrue(res2.downloadAvIds.contains("a"));
+        assertFalse(res2.uploadAvIds.contains("a"));
+
+        SyncAccount r2 = rec("a");
+        r2.hasAvatar = true;
+        r2.avatarSha256 = "aaa";
+        r2.avatarUpdatedAt = 50;
+        SyncMerger.Result res3 = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r2)));
+        assertFalse(res3.uploadAvIds.contains("a"));
+        assertFalse(res3.downloadAvIds.contains("a"));
+    }
+
+    @Test
+    public void merge_avatarClearPropagates() {
+        // 远端把头像清掉且时间戳更新：合并结果无头像、无传输，本地据此删文件
+        SyncAccount l = rec("a");
+        l.hasAvatar = true;
+        l.avatarSha256 = "aaa";
+        l.avatarUpdatedAt = 100;
+        SyncAccount r = rec("a");
+        r.hasAvatar = false;
+        r.avatarSha256 = "";
+        r.avatarUpdatedAt = 300;
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r)));
+        assertFalse(res.merged.get(0).hasAvatar);
+        assertEquals("", res.merged.get(0).avatarSha256);
+        assertEquals(300, res.merged.get(0).avatarUpdatedAt);
+        assertFalse(res.uploadAvIds.contains("a"));
+        assertFalse(res.downloadAvIds.contains("a"));
+
+        // 反过来本地清除更新：同样无传输，远端据此清文件
+        SyncMerger.Result res2 = SyncMerger.merge(
+                new ArrayList<>(List.of(r)), new ArrayList<>(List.of(l)));
+        assertFalse(res2.merged.get(0).hasAvatar);
+        assertFalse(res2.uploadAvIds.contains("a"));
+        assertFalse(res2.downloadAvIds.contains("a"));
+    }
+
+    @Test
+    public void merge_avatarIndependentOfFieldsAndBg() {
+        // 头像时间戳独立：字段/背景都取本地时，头像仍可单独取远端
+        SyncAccount l = rec("a");
+        l.name = "local-name";
+        l.updatedAt = 500;
+        l.hasBackground = true;
+        l.bgSha256 = "bg-local";
+        l.bgUpdatedAt = 500;
+        l.hasAvatar = true;
+        l.avatarSha256 = "av-local";
+        l.avatarUpdatedAt = 100;
+        SyncAccount r = rec("a");
+        r.name = "remote-name";
+        r.updatedAt = 100;
+        r.hasAvatar = true;
+        r.avatarSha256 = "av-remote";
+        r.avatarUpdatedAt = 400;
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r)));
+        SyncAccount m = res.merged.get(0);
+        assertEquals("local-name", m.name);
+        assertEquals("bg-local", m.bgSha256);
+        assertEquals("av-remote", m.avatarSha256);
+        assertTrue(res.downloadAvIds.contains("a"));
+        assertFalse(res.downloadBgIds.contains("a"));
+    }
+
+    @Test
+    public void merge_union_avatarTransfers() {
+        SyncAccount l = rec("local-1");
+        l.hasAvatar = true;
+        l.avatarSha256 = "aaa";
+        SyncAccount r = rec("remote-1");
+        r.hasAvatar = true;
+        r.avatarSha256 = "bbb";
+        SyncAccount tomb = rec("remote-2");
+        tomb.deleted = true;
+        tomb.hasAvatar = true;
+        tomb.avatarSha256 = "ccc";
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(l)), new ArrayList<>(List.of(r, tomb)));
+        assertTrue(res.uploadAvIds.contains("local-1"));
+        assertTrue(res.downloadAvIds.contains("remote-1"));
+        assertFalse(res.downloadAvIds.contains("remote-2")); // 墓碑不拉头像
+        assertFalse(res.uploadAvIds.contains("remote-2"));
+    }
+
+    @Test
     public void merge_union_localOnlyAndRemoteOnly() {
         SyncAccount l = rec("local-1");
         l.hasBackground = true;
@@ -433,6 +541,33 @@ public class NasSyncTest {
         assertTrue(res.dedupedNames.isEmpty());
     }
 
+    @Test
+    public void dedupe_survivorAdoptsNewerAvatarFromLoser() {
+        // 同名同代理的两条本地记录：幸存者（updatedAt 新）头像旧，败者头像新 →
+        // 幸存者收编败者的头像组，败者转墓碑且退出头像传输集合（与背景同口径）
+        SyncAccount s = dupRec("acc-s", "W", "http://h:1", "", 300, "", 0);
+        s.hasAvatar = true;
+        s.avatarSha256 = "old";
+        s.avatarUpdatedAt = 100;
+        SyncAccount l = dupRec("acc-l", "W", "http://h:1", "", 100, "", 0);
+        l.hasAvatar = true;
+        l.avatarSha256 = "new";
+        l.avatarUpdatedAt = 200;
+        SyncMerger.Result res = SyncMerger.merge(
+                new ArrayList<>(List.of(s, l)), new ArrayList<>());
+        SyncAccount survivor = byId(res, "acc-s");
+        assertFalse(survivor.deleted);
+        assertTrue(survivor.hasAvatar);
+        assertEquals("new", survivor.avatarSha256);
+        assertEquals(200, survivor.avatarUpdatedAt);
+        assertTrue(byId(res, "acc-l").deleted);
+        assertFalse(res.uploadAvIds.contains("acc-l"));
+        assertFalse(res.downloadAvIds.contains("acc-l"));
+        // 幸存者本地现值仍是旧图、合并结果已是新图：按与背景相同的重整规则走下载
+        assertTrue(res.downloadAvIds.contains("acc-s"));
+        assertFalse(res.uploadAvIds.contains("acc-s"));
+    }
+
     // ---------- 记录 JSON / 标签 ----------
 
     @Test
@@ -447,6 +582,9 @@ public class NasSyncTest {
         a.hasBackground = true;
         a.bgSha256 = "abc";
         a.bgUpdatedAt = 11;
+        a.hasAvatar = true;
+        a.avatarSha256 = "def";
+        a.avatarUpdatedAt = 14;
         a.ck = "hatch_sess=V";
         a.ckUpdatedAt = 12;
         a.updatedAt = 13;
@@ -454,6 +592,18 @@ public class NasSyncTest {
         assertTrue(a.sameContentAs(back));
         assertEquals(List.of("主力", "电商"), SyncAccount.tagsFromString(back.tags));
         assertEquals("主力,电商", SyncAccount.tagsToString(List.of("主力", "电商")));
+    }
+
+    @Test
+    public void syncAccount_legacyJsonWithoutAvatarFields_defaultsNoAvatar() throws Exception {
+        // 旧端写出的文档没有头像图片字段：解析为无头像，不影响其余字段
+        SyncAccount back = SyncAccount.fromJson(
+                new JSONObject("{\"id\":\"acc-old\",\"name\":\"old\",\"hasBackground\":true}"));
+        assertNotNull(back);
+        assertFalse(back.hasAvatar);
+        assertEquals("", back.avatarSha256);
+        assertEquals(0, back.avatarUpdatedAt);
+        assertTrue(back.hasBackground);
     }
 
     @Test
@@ -478,6 +628,7 @@ public class NasSyncTest {
         a.updatedAt = 1000;
         a.ckUpdatedAt = 2000;
         a.bgUpdatedAt = 3000;
+        a.avatarUpdatedAt = 4000;
         String json = AccountJsonCodec.toJson(new ArrayList<>(List.of(a)));
         List<Account> back = AccountJsonCodec.fromJsonOrNull(json);
         assertNotNull(back);
@@ -486,6 +637,7 @@ public class NasSyncTest {
         assertEquals(1000, back.get(0).updatedAt);
         assertEquals(2000, back.get(0).ckUpdatedAt);
         assertEquals(3000, back.get(0).bgUpdatedAt);
+        assertEquals(4000, back.get(0).avatarUpdatedAt);
     }
 
     @Test
@@ -498,6 +650,7 @@ public class NasSyncTest {
         assertEquals(0, back.get(0).updatedAt);
         assertEquals(0, back.get(0).ckUpdatedAt);
         assertEquals(0, back.get(0).bgUpdatedAt);
+        assertEquals(0, back.get(0).avatarUpdatedAt);
     }
 
     // ---------- 账号顺序合并 ----------

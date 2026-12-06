@@ -114,6 +114,10 @@ final class SyncHttpClient {
         return "/bg_" + syncId + ".jpg";
     }
 
+    static String avPath(String syncId) {
+        return "/av_" + syncId + ".png";
+    }
+
     /** 一轮同步锁定的会话：命中的基地址 + 实际认证用户名 + 拉到的远端文档（docBytes 为 null = 远端尚无文件） */
     static final class Session {
         final String base;
@@ -181,6 +185,20 @@ final class SyncHttpClient {
             }
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) throw new HttpStatusException(code, path);
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    /** DELETE 文件；2xx 与 404（本就不存在）都算成功，其余非 2xx 抛 HttpStatusException */
+    static void delete(String base, String path, String user, String password)
+            throws IOException {
+        HttpURLConnection conn = connect(base, path, "DELETE", user, password);
+        try {
+            int code = conn.getResponseCode();
+            if ((code < 200 || code >= 300) && code != HttpURLConnection.HTTP_NOT_FOUND) {
+                throw new HttpStatusException(code, path);
+            }
         } finally {
             conn.disconnect();
         }

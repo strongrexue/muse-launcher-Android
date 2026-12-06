@@ -39,6 +39,8 @@ public class Account {
     public long ckUpdatedAt;
     /** 背景图最后修改时间（背景独立合并，旧数据默认 0） */
     public long bgUpdatedAt;
+    /** 头像图片最后修改时间（头像独立合并，旧数据默认 0） */
+    public long avatarUpdatedAt;
     /** 登录态：运行时从 CookieManager 探测，不持久化 */
     public boolean logged;
 

@@ -39,6 +39,7 @@ final class AccountJsonCodec {
                 o.put("updated_at", a.updatedAt);
                 o.put("ck_updated_at", a.ckUpdatedAt);
                 o.put("bg_updated_at", a.bgUpdatedAt);
+                o.put("avatar_updated_at", a.avatarUpdatedAt);
                 arr.put(o);
             }
             return arr.toString();
@@ -92,6 +93,7 @@ final class AccountJsonCodec {
                 a.updatedAt = o.optLong("updated_at", 0L);
                 a.ckUpdatedAt = o.optLong("ck_updated_at", 0L);
                 a.bgUpdatedAt = o.optLong("bg_updated_at", 0L);
+                a.avatarUpdatedAt = o.optLong("avatar_updated_at", 0L);
                 out.add(a);
             } catch (Exception ignoredEntry) {
                 // 单条损坏不影响其余条目

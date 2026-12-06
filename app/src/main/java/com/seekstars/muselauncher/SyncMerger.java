@@ -18,7 +18,10 @@ import java.util.Set;
  * - 背景图：hasBackground/bgSha256/bgUpdatedAt 整组取 bgUpdatedAt 大的一方；
  *   合并结果的 sha 与本地不同 → 需要下载（downloadBg），与远端不同 → 需要上传（uploadBg），
  *   按 sha 判断而不是只看时间戳，保证同步幂等、不会反复传同一张图；
- * - deleted=true 的墓碑只要字段组胜出就保留在合并结果里（本地据此删号），不参与 CK/背景传输。
+ * - 头像图片：hasAvatar/avatarSha256/avatarUpdatedAt 整组取 avatarUpdatedAt 大的一方，
+ *   传输判定与背景图完全同规则（downloadAv / uploadAv）；清除头像也是经这一路传播：
+ *   胜出一方的 hasAvatar=false 会让各端删本地头像文件、并删远端 av_ 文件；
+ * - deleted=true 的墓碑只要字段组胜出就保留在合并结果里（本地据此删号），不参与 CK/背景/头像传输。
  * - 最后做一轮防重复合并：存活记录里名称与双代理都相同但 id 不同的，判定为两端各建过
  *   的同一个账号，只留 updatedAt 较新的一个（数据仍按三路时间戳从组内取最新），
  *   其余转墓碑，合并掉的名字记进 Result.dedupedNames 供状态文案提示。
@@ -35,6 +38,10 @@ final class SyncMerger {
         final Set<String> downloadBgIds = new LinkedHashSet<>();
         /** 需要把本地背景图上传到 NAS 的账号 id */
         final Set<String> uploadBgIds = new LinkedHashSet<>();
+        /** 需要从 NAS 下载头像图片覆盖本地的账号 id */
+        final Set<String> downloadAvIds = new LinkedHashSet<>();
+        /** 需要把本地头像图片上传到 NAS 的账号 id */
+        final Set<String> uploadAvIds = new LinkedHashSet<>();
         /** 本轮被自动去重合并掉的重复账号名（幸存者名，供状态文案提示用户） */
         final List<String> dedupedNames = new ArrayList<>();
         boolean docChanged;
@@ -59,6 +66,7 @@ final class SyncMerger {
                 result.merged.add(m);
                 result.docChanged = true;
                 if (!m.deleted && m.hasBackground) result.uploadBgIds.add(id);
+                if (!m.deleted && m.hasAvatar) result.uploadAvIds.add(id);
                 continue;
             }
             if (l == null) {
@@ -66,6 +74,7 @@ final class SyncMerger {
                 SyncAccount m = r.copy();
                 result.merged.add(m);
                 if (!m.deleted && m.hasBackground) result.downloadBgIds.add(id);
+                if (!m.deleted && m.hasAvatar) result.downloadAvIds.add(id);
                 continue;
             }
             SyncAccount m = new SyncAccount();
@@ -90,6 +99,18 @@ final class SyncMerger {
                     result.downloadBgIds.add(id);
                 } else if (b == l && !l.bgSha256.equals(r.bgSha256)) {
                     result.uploadBgIds.add(id);
+                }
+            }
+            // 头像组：avatarUpdatedAt 大者胜，相等取本地；传输与否按 sha 是否一致决定（与背景同规则）
+            SyncAccount av = r.avatarUpdatedAt > l.avatarUpdatedAt ? r : l;
+            m.hasAvatar = av.hasAvatar;
+            m.avatarSha256 = av.avatarSha256;
+            m.avatarUpdatedAt = Math.max(l.avatarUpdatedAt, r.avatarUpdatedAt);
+            if (!m.deleted && m.hasAvatar) {
+                if (av == r && !r.avatarSha256.equals(l.avatarSha256)) {
+                    result.downloadAvIds.add(id);
+                } else if (av == l && !l.avatarSha256.equals(r.avatarSha256)) {
+                    result.uploadAvIds.add(id);
                 }
             }
             // CK：独立合并（规则见类注释）
@@ -126,7 +147,7 @@ final class SyncMerger {
      * 都相同」分组，组内有多个不同 id 时判定为同一账号：
      *
      * - 幸存者 = updatedAt 较新的记录（平局取合并列表中先出现的一个），保留其 id；
-     * - CK / 背景仍按各自的时间戳规则从组内取最新（与三路合并同口径），
+     * - CK / 背景 / 头像仍按各自的时间戳规则从组内取最新（与多路合并同口径），
      *   幸存者最终 CK 与本地现值不同（或本地根本没有幸存者这条）时产生 importCk，
      *   避免本地那份较新的 CK 随着败者账号被删而丢失；
      * - 其余记录就地转成墓碑（deleted=true、updatedAt=当前时间），让删除正常传播，
@@ -175,12 +196,25 @@ final class SyncMerger {
                 survivor.bgSha256 = bgWinner.bgSha256;
                 survivor.bgUpdatedAt = bgWinner.bgUpdatedAt;
             }
+            // 头像：组内 avatarUpdatedAt 最大的一份胜出（与背景同口径）
+            SyncAccount avWinner = survivor;
+            for (SyncAccount m : group) {
+                if (m.avatarUpdatedAt > avWinner.avatarUpdatedAt) avWinner = m;
+            }
+            boolean avChanged = avWinner != survivor;
+            if (avChanged) {
+                survivor.hasAvatar = avWinner.hasAvatar;
+                survivor.avatarSha256 = avWinner.avatarSha256;
+                survivor.avatarUpdatedAt = avWinner.avatarUpdatedAt;
+            }
             // 传输集合重整：败者全部摘除；幸存者按合并结果与本地/远端现值重新判定
             for (SyncAccount m : group) {
                 if (m == survivor) continue;
                 result.importCkIds.remove(m.id);
                 result.downloadBgIds.remove(m.id);
                 result.uploadBgIds.remove(m.id);
+                result.downloadAvIds.remove(m.id);
+                result.uploadAvIds.remove(m.id);
             }
             if (bgChanged && !survivor.deleted) {
                 result.downloadBgIds.remove(survivor.id);
@@ -193,6 +227,19 @@ final class SyncMerger {
                         result.downloadBgIds.add(survivor.id);
                     } else if (rs == null || !survivor.bgSha256.equals(rs.bgSha256)) {
                         result.uploadBgIds.add(survivor.id);
+                    }
+                }
+            }
+            if (avChanged && !survivor.deleted) {
+                result.downloadAvIds.remove(survivor.id);
+                result.uploadAvIds.remove(survivor.id);
+                if (survivor.hasAvatar) {
+                    SyncAccount ls = localById.get(survivor.id);
+                    SyncAccount rs = remoteById.get(survivor.id);
+                    if (ls == null || !survivor.avatarSha256.equals(ls.avatarSha256)) {
+                        result.downloadAvIds.add(survivor.id);
+                    } else if (rs == null || !survivor.avatarSha256.equals(rs.avatarSha256)) {
+                        result.uploadAvIds.add(survivor.id);
                     }
                 }
             }
