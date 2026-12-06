@@ -33,12 +33,14 @@ package com.seekstars.muselauncher;
  * （reason=fetch|type|size）让宿主打日志，不再静默（debug19 时空闲态
  * 动图是 image/* 被 video-only 闸门静默丢弃，就是没日志才难定位）。
  *
- * 可点击祖先识别（debug20）：快照额外带 tapHref/tapInfo——原装卡在主
- * 会话页可点击、在**页内**打开审批面板（不是网址跳转）。tapInfo 记录
- * 卡元素及其祖先中最近的可点击祖先（a/button/[role=button]）的
- * tag|class 前 80 字|aria-label/文本前 20 字，tapHref（最近 a[href]）
- * 一并记下，两者都只进 harvest 日志供识别元素，不用于跳转。悬浮卡的
- * 点击由宿主在当前旁聊页执行 {@link #buildCardTapScript()} 页内触发。
+ * 可点击祖先识别（debug20，debug21 补祖先链）：快照额外带
+ * tapHref/tapInfo——原装卡在主会话页可点击、在**页内**打开审批面板
+ * （不是网址跳转）。tapInfo 记录卡元素向上 12 层内最近的可点击祖先
+ * （a/button/[role=button]）的 tag|class 前 80 字|aria-label/文本前
+ * 20 字；12 层内找不到时改为记录祖先链（chain: 前缀，每层
+ * tag|class 前 40 字|role）。tapHref（最近 a[href]）一并记下，两者
+ * 都只进 harvest 日志供识别元素，不用于跳转。悬浮卡的点击由宿主在
+ * 当前旁聊页执行 {@link #buildCardTapScript()} 页内触发。
  *
  * 注入落点：MainActivity.onPageFinished 的既有同步点（与 TaskProbe 并列），
  * 所有 muse.ai 页面都注入；没有原生卡的页面（旁聊等）扫不到目标就静默。
@@ -61,12 +63,19 @@ public final class CharmHarvestHelper {
     }
 
     /**
-     * 悬浮卡点击的页内触发脚本（debug20）：用户点悬浮卡时宿主对**当前
-     * 旁聊页**执行本脚本，复刻原装卡点击在页内打开审批面板的路径——
-     * step1：在页面头部找头像/状态入口（header 内 [class*=status-avatar]、
-     * [class*=avatar]、img[alt*=avatar]）的可点击祖先并 click；
-     * step2：轮询最多约 2 秒等面板出现，找文本为「审批」或 href/class 含
-     * approvals 的页签/按钮并 click。
+     * 悬浮卡点击的页内触发脚本（debug20，debug21 放宽为 v2）：用户点
+     * 悬浮卡时宿主对**当前旁聊页**执行本脚本，复刻原装卡点击在页内
+     * 打开审批面板的路径——
+     * step1：先按原选择器在页面头部找头像/状态入口（header 内
+     * [class*=status-avatar]、[class*=avatar]、img[alt*=avatar]）的
+     * 可点击祖先并 click；找不到时兜底——全页 button/a/[role=button]
+     * 中位于顶部（rect.top&lt;70、高 ≤72）且内含 img/svg 的元素取最靠右
+     * 的一个 click（debug20 真机上原选择器在旁聊页零命中，日志全是
+     * no-entry）；仍找不到时进倾倒模式：把顶部区域（rect.top&lt;90）
+     * 的可点击元素逐个以 step=0 回传（最多 10 条，带 tag/class/文本/
+     * aria-label/尺寸位置），供下一轮真机日志直接认出真正的面板入口；
+     * step2：step1 成功才跑——轮询最多约 2 秒等面板出现，找文本为
+     * 「审批」或 href/class 含 approvals 的页签/按钮并 click。
      * 每步结果经 MuseCharm 桥 onTapStep 回传（kind=tapStep），宿主在
      * DIAG 下打 `tap step` 日志——本轮以日志为验收依据。脚本只由用户
      * 点击手势触发，不随页面注入常驻。
@@ -104,7 +113,26 @@ public final class CharmHarvestHelper {
         sb.append("  function brief(e) {\n");
         sb.append("    return (e.tagName || '') + '|' + cls(e).slice(0, 80);\n");
         sb.append("  }\n");
-        sb.append("  // step1：头部头像/状态入口\n");
+        sb.append("  function rectOf(e) {\n");
+        sb.append("    try { return e.getBoundingClientRect(); } catch (err) { return null; }\n");
+        sb.append("  }\n");
+        sb.append("  function briefRect(e) {\n");
+        sb.append("    var r = rectOf(e);\n");
+        sb.append("    if (!r) return brief(e);\n");
+        sb.append("    return brief(e) + ' @' + Math.round(r.left) + ',' + Math.round(r.top)\n");
+        sb.append("      + ' ' + Math.round(r.width) + 'x' + Math.round(r.height);\n");
+        sb.append("  }\n");
+        sb.append("  function normText(s) {\n");
+        sb.append("    return (s || '').replace(/\\s+/g, ' ').trim();\n");
+        sb.append("  }\n");
+        sb.append("  function allClickables() {\n");
+        sb.append("    try { return document.querySelectorAll('a,button,[role=\"button\"]'); }\n");
+        sb.append("    catch (e) { return []; }\n");
+        sb.append("  }\n");
+        sb.append("  function hasMedia(e) {\n");
+        sb.append("    try { return !!e.querySelector('img,svg'); } catch (err) { return false; }\n");
+        sb.append("  }\n");
+        sb.append("  // step1：头部头像/状态入口（原选择器）\n");
         sb.append("  var scope = document.querySelector('header') || document.body;\n");
         sb.append("  var cands = [];\n");
         sb.append("  try {\n");
@@ -116,15 +144,44 @@ public final class CharmHarvestHelper {
         sb.append("    if (target) break;\n");
         sb.append("  }\n");
         sb.append("  if (!target) {\n");
+        sb.append("    // 兜底（debug21）：顶部带图/图标的可点击元素取最靠右的一个\n");
+        sb.append("    var clicks = allClickables();\n");
+        sb.append("    var bestLeft = -Infinity;\n");
+        sb.append("    for (var f = 0; f < clicks.length; f++) {\n");
+        sb.append("      var fe = clicks[f];\n");
+        sb.append("      var fr = rectOf(fe);\n");
+        sb.append("      if (!fr || fr.width <= 0 || fr.height <= 0) continue;\n");
+        sb.append("      if (!(fr.top < 70) || fr.height > 72) continue;\n");
+        sb.append("      if (!hasMedia(fe)) continue;\n");
+        sb.append("      if (fr.left > bestLeft) { bestLeft = fr.left; target = fe; }\n");
+        sb.append("    }\n");
+        sb.append("  }\n");
+        sb.append("  if (!target) {\n");
+        sb.append("    // 倾倒模式（debug21）：顶部可点击元素逐个 step=0 回传供认入口\n");
+        sb.append("    var dump = allClickables();\n");
+        sb.append("    var dumped = 0;\n");
+        sb.append("    for (var d = 0; d < dump.length && dumped < 10; d++) {\n");
+        sb.append("      var de = dump[d];\n");
+        sb.append("      var dr = rectOf(de);\n");
+        sb.append("      if (!dr || dr.width <= 0 || dr.height <= 0 || !(dr.top < 90)) continue;\n");
+        sb.append("      var aria = '';\n");
+        sb.append("      try { aria = de.getAttribute('aria-label') || ''; } catch (err) {}\n");
+        sb.append("      report(0, false, (de.tagName || '') + '|' + cls(de).slice(0, 60)\n");
+        sb.append("        + '|' + normText(de.textContent).slice(0, 16)\n");
+        sb.append("        + '|' + normText(aria).slice(0, 24)\n");
+        sb.append("        + '|' + Math.round(dr.width) + 'x' + Math.round(dr.height)\n");
+        sb.append("        + '@' + Math.round(dr.left) + ',' + Math.round(dr.top));\n");
+        sb.append("      dumped++;\n");
+        sb.append("    }\n");
         sb.append("    report(1, false, 'no-entry');\n");
         sb.append("    report(2, false, 'skipped');\n");
         sb.append("    return;\n");
         sb.append("  }\n");
         sb.append("  try {\n");
         sb.append("    target.click();\n");
-        sb.append("    report(1, true, brief(target));\n");
+        sb.append("    report(1, true, briefRect(target));\n");
         sb.append("  } catch (e) {\n");
-        sb.append("    report(1, false, brief(target));\n");
+        sb.append("    report(1, false, briefRect(target));\n");
         sb.append("    report(2, false, 'skipped');\n");
         sb.append("    return;\n");
         sb.append("  }\n");
@@ -299,20 +356,25 @@ public final class CharmHarvestHelper {
         sb.append("    return { name: name, status: status };\n");
         sb.append("  }\n");
         sb.append("\n");
-        sb.append("  // 可点击祖先识别：自卡元素起向上找最近的 a[href]（仅日志参考）\n");
-        sb.append("  // 与最近的可点击祖先（a/button/[role=button]）的识别信息 tapInfo\n");
+        sb.append("  // 可点击祖先识别：自卡元素起向上 12 层找最近的 a[href]（仅日志\n");
+        sb.append("  // 参考）与最近的可点击祖先（a/button/[role=button]）的识别信息\n");
+        sb.append("  // tapInfo；12 层内仍找不到可点击祖先时（debug21：debug20 真机\n");
+        sb.append("  // 全程为空），tapInfo 改记祖先链 chain:tag|class前40|role>...\n");
         sb.append("  function tapOf(card) {\n");
         sb.append("    var href = '', info = '';\n");
+        sb.append("    var chain = [];\n");
         sb.append("    var n = card;\n");
         sb.append("    var guard = 0;\n");
         sb.append("    while (n && guard++ < 12) {\n");
         sb.append("      try {\n");
+        sb.append("        var role = (n.getAttribute && n.getAttribute('role')) || '';\n");
+        sb.append("        chain.push((n.tagName || '') + '|' + cls(n).slice(0, 40) + '|' + role);\n");
         sb.append("        if (!href && n.tagName === 'A') {\n");
         sb.append("          var h = n.getAttribute('href') || '';\n");
         sb.append("          if (h) href = h;\n");
         sb.append("        }\n");
         sb.append("        if (!info && (n.tagName === 'A' || n.tagName === 'BUTTON'\n");
-        sb.append("            || (n.getAttribute && n.getAttribute('role') === 'button'))) {\n");
+        sb.append("            || role === 'button')) {\n");
         sb.append("          var lbl = norm(n.getAttribute('aria-label') || n.textContent || '').slice(0, 20);\n");
         sb.append("          info = n.tagName + '|' + cls(n).slice(0, 80) + '|' + lbl;\n");
         sb.append("        }\n");
@@ -320,6 +382,7 @@ public final class CharmHarvestHelper {
         sb.append("      if (href && info) break;\n");
         sb.append("      n = n.parentElement;\n");
         sb.append("    }\n");
+        sb.append("    if (!info && chain.length) info = 'chain:' + chain.join('>');\n");
         sb.append("    return { href: href, info: info };\n");
         sb.append("  }\n");
         sb.append("\n");

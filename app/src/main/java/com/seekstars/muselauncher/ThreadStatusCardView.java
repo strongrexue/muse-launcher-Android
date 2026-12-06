@@ -47,6 +47,10 @@ import java.util.concurrent.Executors;
  * onInterceptTouchEvent 返回 false。本 View 是 WRAP_CONTENT， bounds
  * 之外根本不属于本 View，事件照常落到 WebView，穿透不变。
  *
+ * 层级（debug21）：位置与原装卡对齐（宿主 topMargin 6dp）后靠层级
+ * 防遮挡——构造时设 elevation 24dp，且每次 showCard 都 bringToFront，
+ * 保证不被 mainContentArea 内其他层盖住。
+ *
  * 媒体回退链（宿主按此顺序组装 Model 后传入，本类负责逐级执行）：
  *   1. localPath 本地文件（blob 字节回传落盘；debug20 起含图片——
  *      按扩展名分流：图片走 ImageDecoder（动图 AnimatedImageDrawable
@@ -160,6 +164,8 @@ public final class ThreadStatusCardView extends LinearLayout {
         setVisibility(GONE);
 
         float density = context.getResources().getDisplayMetrics().density;
+        // debug21：抬高层级防遮挡（与 showCard 里的 bringToFront 双保险）
+        setElevation(24f * density);
         int mediaPx = Math.round(MEDIA_DP * density);
 
         mediaWrap = new FrameLayout(context);
@@ -260,6 +266,7 @@ public final class ThreadStatusCardView extends LinearLayout {
             return;
         }
         model = m;
+        bringToFront(); // debug21：每次展示都回到宿主容器最上层，防被其他层遮挡
         applyTexts(m);
         String key = m.mediaKey();
         if (!key.equals(currentMediaKey)) {

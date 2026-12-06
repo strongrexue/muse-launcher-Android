@@ -120,6 +120,11 @@ public class CharmHarvestHelperTest {
         assertTrue(s.contains("tapInfo: tap.info"));
         assertTrue(s.contains("cls(n).slice(0, 80)"));
         assertTrue(s.contains(".slice(0, 20)"));
+        // debug21：向上 12 层仍找不到可点击祖先时改记祖先链（chain: 前缀，
+        // 每层 tag|class 前 40 字|role）
+        assertTrue(s.contains("guard++ < 12"));
+        assertTrue(s.contains("cls(n).slice(0, 40)"));
+        assertTrue(s.contains("'chain:' + chain.join('>')"));
     }
 
     @Test
@@ -136,6 +141,27 @@ public class CharmHarvestHelperTest {
         assertTrue(s.contains("kind: 'tapStep'"));
         assertTrue(s.contains("report(1,"));
         assertTrue(s.contains("report(2,"));
+    }
+
+    @Test
+    public void cardTapScript_fallbackAndDumpMode() {
+        String s = CharmHarvestHelper.buildCardTapScript();
+        // debug21 兜底：顶部（top<70、高 ≤72）内含 img/svg 的可点击元素取最靠右
+        assertTrue(s.contains("querySelectorAll('a,button,[role=\"button\"]')"));
+        assertTrue(s.contains("fr.top < 70"));
+        assertTrue(s.contains("fr.height > 72"));
+        assertTrue(s.contains("querySelector('img,svg')"));
+        assertTrue(s.contains("fr.left > bestLeft"));
+        // 成功回传带 brief+rect
+        assertTrue(s.contains("report(1, true, briefRect(target))"));
+        // 倾倒模式：顶部（top<90）可点击元素逐个 step=0 回传，最多 10 条，
+        // 字段为 tag|class前60|文本前16|aria-label前24|w×h@x,y
+        assertTrue(s.contains("report(0, false"));
+        assertTrue(s.contains("dumped < 10"));
+        assertTrue(s.contains("dr.top < 90"));
+        assertTrue(s.contains("cls(de).slice(0, 60)"));
+        assertTrue(s.contains(".slice(0, 16)"));
+        assertTrue(s.contains(".slice(0, 24)"));
     }
 
     @Test

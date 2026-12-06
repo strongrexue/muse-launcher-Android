@@ -149,8 +149,10 @@ public final class CharmHarvestStore {
         /** 最近的 a[href]（仅日志参考；点击是页内开面板，不做网址跳转） */
         public final String tapHref;
         /**
-         * 最近可点击祖先的识别信息（debug20，仅日志）：tag|class 前 80 字|
-         * aria-label/文本前 20 字——供真机判读原装卡点的是哪个元素。
+         * 可点击祖先的识别信息（debug20，仅日志）：tag|class 前 80 字|
+         * aria-label/文本前 20 字——供真机判读原装卡点的是哪个元素；
+         * 向上 12 层找不到可点击祖先时为祖先链（debug21）：chain: 前缀，
+         * 每层 tag|class 前 40 字|role。
          */
         public final String tapInfo;
 

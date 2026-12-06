@@ -254,10 +254,10 @@ public class MainActivity extends AppCompatActivity {
     private View updateBadgeDot;
     private TextView updateVersionSub;
     private final TaskBoardStore taskBoard = new TaskBoardStore();
-    /** v1.5.20 旁聊原生悬浮状态卡：原装卡采集存储 + 悬浮卡 View + 各账号最新活动态 */
+    /** v1.5.20 旁聊原生悬浮状态卡：原装卡采集存储 + 悬浮卡 View + 按旁聊分存的活动缓存（debug21） */
     private CharmHarvestStore charmStore;
     private ThreadStatusCardView threadStatusCardView;
-    private final Map<Long, CharmHarvestStore.ParsedActivity> threadActivityByAccount = new HashMap<>();
+    private final ThreadActivityCache threadActivityCache = new ThreadActivityCache();
     /** blob 字节回传组装器 + 每（账号|状态|blobRef 组）最近一次请求时刻（debug20 冷却键含 ref，60 秒防重复触发） */
     private final CharmBlobAssembler charmBlobAssembler = new CharmBlobAssembler();
     private final Map<String, Long> charmBlobRequestedAt = new HashMap<>();
@@ -4276,10 +4276,10 @@ public class MainActivity extends AppCompatActivity {
 
     /**
      * v1.5.20：把原生悬浮状态卡挂到 mainContentArea 顶层（WebView 之上、顶部居中），初始隐藏。
-     * debug20：topMargin 下移到 54dp——页面自带的任务胶囊在顶部居中
-     * （y≈16–48 CSS px），原 6dp 时悬浮卡的状态行正好与它叠印成重影；
-     * 54dp 让整卡（头像+名字+状态行）落在胶囊下方。主会话页原生卡位置
-     * 不受影响（悬浮卡在主会话本就让位不显示）。
+     * debug21：topMargin 改回 6dp 与原装卡位置对齐——debug20 下移到
+     * 54dp 后真机对比原装卡位置是错位且被遮挡的；防遮挡改走层级手段
+     * （卡自身 elevation 24dp + 每次 showCard 时 bringToFront，见
+     * ThreadStatusCardView）。状态胶囊的接近实心底色保留 debug20 的。
      */
     private void setupThreadStatusCardView() {
         if (!(mainContentArea instanceof FrameLayout)) return;
@@ -4288,7 +4288,7 @@ public class MainActivity extends AppCompatActivity {
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        lp.topMargin = dp(54);
+        lp.topMargin = dp(6);
         ((FrameLayout) mainContentArea).addView(card, lp);
         threadStatusCardView = card;
     }
@@ -4329,10 +4329,10 @@ public class MainActivity extends AppCompatActivity {
             logCharmCardDiag("hide", "not-thread", "none", "");
             return;
         }
-        CharmHarvestStore.ParsedActivity act = threadActivityByAccount.get(cur.id);
-        if (act == null || !tid.equals(MuseUrlHelper.threadId(act.url))) {
+        CharmHarvestStore.ParsedActivity act = threadActivityCache.get(cur.id, tid);
+        if (act == null) {
             card.hideCard();
-            logCharmCardDiag("hide", "no-activity", "none", "");
+            logCharmCardNoActivity(tid);
             return;
         }
         if (act.nativeCard) {
@@ -4407,6 +4407,14 @@ public class MainActivity extends AppCompatActivity {
         if (BuildConfig.DIAG) {
             DiagLog.log("CharmCard", "card " + action + " reason=" + reason
                     + " media=" + media + " status=" + status);
+        }
+    }
+
+    /** no-activity 专用日志（debug21）：附当前 threadId 与活动缓存条数，便于定位「有的旁聊不出卡」 */
+    private void logCharmCardNoActivity(String tid) {
+        if (BuildConfig.DIAG) {
+            DiagLog.log("CharmCard", "card hide reason=no-activity media=none status="
+                    + " tid=" + tid + " cached=" + threadActivityCache.size());
         }
     }
 
@@ -4503,7 +4511,7 @@ public class MainActivity extends AppCompatActivity {
                             + " cand=" + cand
                             + " candidates=" + ev.candidates.size()
                             + " tap=" + truncateForDiag(ev.tapHref, 60)
-                            + " tapInfo=" + truncateForDiag(ev.tapInfo, 100));
+                            + " tapInfo=" + truncateForDiag(ev.tapInfo, 600));
                 }
                 maybeRequestCharmBlob(accountId, ev.statusText);
                 if (accountId == store.getCurrentId()) refreshThreadStatusCard();
@@ -4593,8 +4601,10 @@ public class MainActivity extends AppCompatActivity {
             mainHandler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 if (store.findById(accountId) == null) return;
-                CharmHarvestStore.ParsedActivity prev = threadActivityByAccount.put(accountId, ev);
-                if (BuildConfig.DIAG && (prev == null
+                String evTid = MuseUrlHelper.threadId(ev.url);
+                CharmHarvestStore.ParsedActivity prev =
+                        threadActivityCache.put(accountId, evTid, ev);
+                if (BuildConfig.DIAG && evTid != null && (prev == null
                         || prev.working != ev.working
                         || !prev.taskText.equals(ev.taskText)
                         || prev.nativeCard != ev.nativeCard)) {
