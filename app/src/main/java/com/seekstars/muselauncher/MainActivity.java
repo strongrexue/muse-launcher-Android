@@ -251,6 +251,10 @@ public class MainActivity extends AppCompatActivity {
     private View updateBadgeDot;
     private TextView updateVersionSub;
     private final TaskBoardStore taskBoard = new TaskBoardStore();
+    /** v1.5.20 旁聊原生悬浮状态卡：原装卡采集存储 + 悬浮卡 View + 各账号最新活动态 */
+    private CharmHarvestStore charmStore;
+    private ThreadStatusCardView threadStatusCardView;
+    private final Map<Long, CharmHarvestStore.ParsedActivity> threadActivityByAccount = new HashMap<>();
     private boolean taskBoardEnabled;
     private boolean completionSoundEnabled;
     /** 完成铃声去重：同一账号同一对话的 completed 事件 15 秒内只响一次 */
@@ -542,6 +546,8 @@ public class MainActivity extends AppCompatActivity {
         if (BuildConfig.DIAG) setupDiagEnvSpoofButton();
         if (BuildConfig.DIAG) setupDiagFullSpoofButton();
         if (BuildConfig.DIAG) setupDiagTopDigButton();
+        charmStore = new CharmHarvestStore(new SharedPreferencesStore(this, CharmHarvestStore.PREFS));
+        setupThreadStatusCardView();
         downloadBanner = findViewById(R.id.downloadBanner);
         downloadBadge = findViewById(R.id.downloadBadge);
         downloadBadgeIcon = findViewById(R.id.downloadBadgeIcon);
@@ -2256,6 +2262,7 @@ public class MainActivity extends AppCompatActivity {
                 super.doUpdateVisitedHistory(view, url, isReload);
                 if (a.id == store.getCurrentId()) {
                     updateBackToMuseButton();
+                    refreshThreadStatusCard();
                 }
             }
 
@@ -2277,6 +2284,9 @@ public class MainActivity extends AppCompatActivity {
                     if (isProbeEnabled()) {
                         view.evaluateJavascript(TaskProbeHelper.buildStartScript(), null);
                     }
+                    // v1.5.20 悬浮状态卡：只读采集原装卡数据 + 旁聊活动观察（脚本自检页面类型）
+                    view.evaluateJavascript(CharmHarvestHelper.buildStartScript(), null);
+                    view.evaluateJavascript(ThreadActivityProbe.buildStartScript(), null);
                     if (a.hasBackground) {
                         view.evaluateJavascript(BackgroundHelper.buildApplyScript(), null);
                     }
@@ -2297,6 +2307,7 @@ public class MainActivity extends AppCompatActivity {
                     hideErrorOverlay();
                 }
                 updateBackToMuseButton();
+                refreshThreadStatusCard();
                 long elapsed = SystemClock.uptimeMillis() - splashShownAt;
                 webContainer.postDelayed(hideSplashRunnable,
                         Math.max(0, MIN_SPLASH_MS - elapsed));
@@ -2426,6 +2437,7 @@ public class MainActivity extends AppCompatActivity {
 
         wv.addJavascriptInterface(new MuseDownloadBridge(), "MuseDownload");
         wv.addJavascriptInterface(new MuseTaskBridge(a.id), "MuseTask");
+        wv.addJavascriptInterface(new MuseCharmBridge(a.id), "MuseCharm");
         final WebView downloadWebView = wv;
         wv.setDownloadListener((url, userAgent, contentDisposition, mimeType, length) ->
                 handleWebDownload(downloadWebView, a.id, url, userAgent, contentDisposition, mimeType));
@@ -3791,6 +3803,7 @@ public class MainActivity extends AppCompatActivity {
             view.stopLoading();
             view.removeJavascriptInterface("MuseDownload");
             view.removeJavascriptInterface("MuseTask");
+            view.removeJavascriptInterface("MuseCharm");
             view.setWebChromeClient(null);
             view.setWebViewClient(new WebViewClient());
             view.setDownloadListener(null);
@@ -4251,6 +4264,131 @@ public class MainActivity extends AppCompatActivity {
                     wv.setVisibility(View.GONE);
                 }
                 renderTaskBoard();
+            });
+        }
+    }
+
+    /** v1.5.20：把原生悬浮状态卡挂到 mainContentArea 顶层（WebView 之上、顶部居中），初始隐藏 */
+    private void setupThreadStatusCardView() {
+        if (!(mainContentArea instanceof FrameLayout)) return;
+        ThreadStatusCardView card = new ThreadStatusCardView(this);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        lp.topMargin = dp(6);
+        ((FrameLayout) mainContentArea).addView(card, lp);
+        threadStatusCardView = card;
+    }
+
+    /**
+     * 悬浮状态卡显隐/内容总判定（幂等，媒体去重在 View 内）：
+     * 当前页是真实旁聊（/thread/<id>，排除 new）+ 该页活动报告已到且与
+     * 当前 thread 对得上且页面没有原生卡 + 该账号有采集数据（助手名 +
+     * 任一可用媒体：远程视频/poster 或本地头像）才显示；其余一律隐藏。
+     * working 时状态文案优先用任务胶囊文本，其次采集到的工作状态文本；
+     * 媒体按 working/idle 从采集映射里挑，对侧缺失时互为兜底。
+     */
+    private void refreshThreadStatusCard() {
+        ThreadStatusCardView card = threadStatusCardView;
+        if (card == null || charmStore == null || store == null) return;
+        Account cur = store.findById(store.getCurrentId());
+        String url = currentWebView != null ? currentWebView.getUrl() : null;
+        String tid = url != null ? MuseUrlHelper.threadId(url) : null;
+        if (cur == null || tid == null || "new".equals(tid)) {
+            card.hideCard();
+            return;
+        }
+        CharmHarvestStore.ParsedActivity act = threadActivityByAccount.get(cur.id);
+        if (act == null || !tid.equals(MuseUrlHelper.threadId(act.url)) || act.nativeCard) {
+            card.hideCard();
+            return;
+        }
+        CharmHarvestStore.Harvest harvest = charmStore.load(cur.id);
+        if (harvest == null || harvest.name.isEmpty()) {
+            card.hideCard();
+            return;
+        }
+        boolean working = act.working;
+        CharmHarvestStore.PickedMedia picked = working
+                ? CharmHarvestStore.pickWorking(harvest)
+                : CharmHarvestStore.pickIdle(harvest);
+        if (picked == null) {
+            picked = working
+                    ? CharmHarvestStore.pickIdle(harvest)
+                    : CharmHarvestStore.pickWorking(harvest);
+        }
+        if (picked == null) picked = CharmHarvestStore.pickAny(harvest);
+        List<String> videoUrls = CharmHarvestStore.playableUrls(
+                picked != null ? picked.entry : null);
+        String poster = CharmHarvestStore.pickPoster(harvest, picked);
+        Bitmap localAvatar = AvatarStore.load(this, cur.id);
+        if (videoUrls.isEmpty() && poster == null && localAvatar == null) {
+            card.hideCard();
+            return;
+        }
+        String statusText;
+        if (working) {
+            if (!act.taskText.isEmpty()) {
+                statusText = act.taskText;
+            } else if (picked != null && !picked.statusText.isEmpty()) {
+                statusText = picked.statusText;
+            } else {
+                statusText = "工作中";
+            }
+        } else {
+            CharmHarvestStore.PickedMedia idlePick = CharmHarvestStore.pickIdle(harvest);
+            statusText = idlePick != null && !idlePick.statusText.isEmpty()
+                    ? idlePick.statusText : "空闲中";
+        }
+        card.showCard(new ThreadStatusCardView.Model(
+                harvest.name, statusText, videoUrls, poster, localAvatar, darkTheme));
+    }
+
+    /** MuseCharm 桥：接收采集脚本（onHarvest）与活动观察脚本（onActivity）的只读回传 */
+    private final class MuseCharmBridge {
+        private final long accountId;
+
+        MuseCharmBridge(long accountId) {
+            this.accountId = accountId;
+        }
+
+        @JavascriptInterface
+        public void onHarvest(String json) {
+            if (json == null || json.length() > 16_384) return;
+            CharmHarvestStore.ParsedHarvest ev = CharmHarvestStore.parseHarvestJson(json);
+            if (ev == null) return;
+            mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (store.findById(accountId) == null || charmStore == null) return;
+                charmStore.reportHarvest(accountId, ev, System.currentTimeMillis());
+                if (BuildConfig.DIAG) {
+                    DiagLog.log("CharmCard", "harvest acct=" + accountId
+                            + " name=" + ev.name + " status=" + ev.statusText
+                            + " src=" + truncateForDiag(ev.videoSrc, 80)
+                            + " candidates=" + ev.candidates.size());
+                }
+                if (accountId == store.getCurrentId()) refreshThreadStatusCard();
+            });
+        }
+
+        @JavascriptInterface
+        public void onActivity(String json) {
+            if (json == null || json.length() > 4096) return;
+            CharmHarvestStore.ParsedActivity ev = CharmHarvestStore.parseActivityJson(json);
+            if (ev == null) return;
+            mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (store.findById(accountId) == null) return;
+                CharmHarvestStore.ParsedActivity prev = threadActivityByAccount.put(accountId, ev);
+                if (BuildConfig.DIAG && (prev == null
+                        || prev.working != ev.working
+                        || !prev.taskText.equals(ev.taskText)
+                        || prev.nativeCard != ev.nativeCard)) {
+                    DiagLog.log("CharmCard", "activity acct=" + accountId
+                            + " working=" + ev.working + " task=" + ev.taskText
+                            + " native=" + ev.nativeCard);
+                }
+                if (accountId == store.getCurrentId()) refreshThreadStatusCard();
             });
         }
     }
@@ -5366,6 +5504,7 @@ public class MainActivity extends AppCompatActivity {
         drawerLayout.closeDrawer(drawerContent);
         // 切号定案：Auto 模式下探测家里代理可达性，结果可能二次切换生效代理
         resolveCurrentAccountProxy();
+        refreshThreadStatusCard();
         return true;
     }
 

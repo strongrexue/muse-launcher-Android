@@ -29,6 +29,30 @@ public final class MuseUrlHelper {
     }
 
     /**
+     * 旁聊页判定：muse.ai 的 /thread/<id> 路径返回 id 本身（新建页返回 "new"，
+     * 由调用方排除），其余情况（非 muse 页、非 thread 路径、id 为空）返回 null。
+     * 允许尾随斜杠，不允许 id 之后再挂子路径。
+     */
+    public static String threadId(String url) {
+        if (!isMusePage(url)) return null;
+        try {
+            String path = URI.create(url.trim()).getPath();
+            if (path == null) return null;
+            String[] seg = path.split("/");
+            // seg 形如 ["", "thread", "<id>"]，尾随斜杠时多一个空段
+            if (seg.length < 3 || !"thread".equals(seg[1])) return null;
+            String id = seg[2];
+            if (id == null || id.isEmpty()) return null;
+            for (int i = 3; i < seg.length; i++) {
+                if (!seg[i].isEmpty()) return null;
+            }
+            return id;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
      * WebView 权限请求（麦克风 / 摄像头）可自动信任的 Muse 相关来源。
      * 启动器自身持有系统权限时，这些来源直接放行，不再弹浏览器站点权限拦截。
      */

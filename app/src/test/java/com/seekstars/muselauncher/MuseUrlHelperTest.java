@@ -2,6 +2,7 @@ package com.seekstars.muselauncher;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -94,5 +95,35 @@ public class MuseUrlHelperTest {
                 Collections.singletonList("https://example.com/a"), 0));
 
         assertEquals(0, MuseUrlHelper.findLastMuseHistoryStep(Collections.emptyList(), 0));
+    }
+
+    @Test
+    public void threadId_realThreadUrls() {
+        assertEquals("6c44ea45-2d32-4127-b07b-33d7ff902efa", MuseUrlHelper.threadId(
+                "https://muse.ai/thread/6c44ea45-2d32-4127-b07b-33d7ff902efa"));
+        // 尾随斜杠、查询串、子域都算同一旁聊
+        assertEquals("abc123", MuseUrlHelper.threadId("https://muse.ai/thread/abc123/"));
+        assertEquals("abc123", MuseUrlHelper.threadId("https://muse.ai/thread/abc123?x=1#y"));
+        assertEquals("abc123", MuseUrlHelper.threadId("https://www.muse.ai/thread/abc123"));
+    }
+
+    @Test
+    public void threadId_newIsReturnedForCallerToExclude() {
+        assertEquals("new", MuseUrlHelper.threadId("https://muse.ai/thread/new"));
+        assertEquals("new", MuseUrlHelper.threadId("https://muse.ai/thread/new/"));
+    }
+
+    @Test
+    public void threadId_nonThreadAndForeignUrls() {
+        assertNull(MuseUrlHelper.threadId("https://muse.ai/"));
+        assertNull(MuseUrlHelper.threadId("https://muse.ai/thread"));
+        assertNull(MuseUrlHelper.threadId("https://muse.ai/thread/"));
+        assertNull(MuseUrlHelper.threadId("https://muse.ai/thread/abc/extra"));
+        assertNull(MuseUrlHelper.threadId("https://muse.ai/chat/abc"));
+        assertNull(MuseUrlHelper.threadId("https://example.com/thread/abc"));
+        assertNull(MuseUrlHelper.threadId("https://notmuse.ai/thread/abc"));
+        assertNull(MuseUrlHelper.threadId("about:blank"));
+        assertNull(MuseUrlHelper.threadId(""));
+        assertNull(MuseUrlHelper.threadId(null));
     }
 }
