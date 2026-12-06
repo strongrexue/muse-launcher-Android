@@ -89,6 +89,7 @@ import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.drawerlayout.widget.DrawerLayout;
 import androidx.webkit.Profile;
 import androidx.webkit.ProfileStore;
+import androidx.webkit.ScriptHandler;
 import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
@@ -306,6 +307,7 @@ public class MainActivity extends AppCompatActivity {
     private TextView diagStatusCardButton;
     private TextView diagDesktopModeButton;
     private TextView diagWideViewportButton;
+    private TextView diagEnvSpoofButton;
     /**
      * 桌面模式探针（仅 DIAG）的运行时状态：开启期间被改设置的那个 WebView 与它
      * 的原设置快照（UA / 宽视口 / 概览模式）。全部只存内存、不持久化，App 重启
@@ -328,6 +330,20 @@ public class MainActivity extends AppCompatActivity {
     private boolean wideViewportProbeOn;
     /** 已开启且正等目标 WebView 的 onPageFinished 触发自动扫描 */
     private boolean wideViewportProbeScanArmed;
+    /**
+     * 环境伪装探针（仅 DIAG）的运行时状态：被武装的那个 WebView、document-start
+     * 脚本的注册句柄（关闭时 remove 注销）与通道标记（true=DocumentStartScript，
+     * false=设备 WebView 不支持该特性、退用 onPageStarted 尽早注入）。伪装只
+     * 存在于页面 JS 环境内，没有宿主侧设置要快照恢复——关闭时注销脚本并重载，
+     * 页面即回到真实环境。与桌面模式探针、宽视口探针互斥（开一个先关其余）。
+     * 同样只存内存、不持久化，App 重启清零。
+     */
+    private WebView envSpoofProbeWebView;
+    private ScriptHandler envSpoofScriptHandler;
+    private boolean envSpoofUseDocStart;
+    private boolean envSpoofProbeOn;
+    /** 已开启且正等目标 WebView 的 onPageFinished 触发自动扫描 */
+    private boolean envSpoofProbeScanArmed;
     private String bannerDownloadToken;
     private boolean bannerShowsApkReady;
     private MediaDownloadHelper.SavedMedia lastSavedMedia;
@@ -498,6 +514,7 @@ public class MainActivity extends AppCompatActivity {
         if (BuildConfig.DIAG) setupDiagStatusCardButton();
         if (BuildConfig.DIAG) setupDiagDesktopModeButton();
         if (BuildConfig.DIAG) setupDiagWideViewportButton();
+        if (BuildConfig.DIAG) setupDiagEnvSpoofButton();
         downloadBanner = findViewById(R.id.downloadBanner);
         downloadBadge = findViewById(R.id.downloadBadge);
         downloadBadgeIcon = findViewById(R.id.downloadBadgeIcon);
@@ -2201,6 +2218,8 @@ public class MainActivity extends AppCompatActivity {
                     updateBackToMuseButton();
                 }
                 if (BuildConfig.DIAG) maybeInjectWideViewportRewrite(view);
+                // 环境伪装探针回退通道：不支持 DocumentStartScript 时在此尽早注入伪装脚本
+                if (BuildConfig.DIAG) maybeInjectEnvSpoofFallback(view);
             }
 
             @Override
@@ -2240,6 +2259,7 @@ public class MainActivity extends AppCompatActivity {
                 // 宽视口探针：加载完成再补注一次改写（防页面在加载中重置 meta），并挂自动扫描
                 if (BuildConfig.DIAG) maybeInjectWideViewportRewrite(view);
                 if (BuildConfig.DIAG) maybeRunWideViewportProbeScan(view);
+                if (BuildConfig.DIAG) maybeRunEnvSpoofProbeScan(view);
                 if (a.id != store.getCurrentId()) return;
                 if (webErrored.get((int) a.id, false)) {
                     showErrorOverlay(null); // 错误页已渲染，保持遮罩等用户重试
@@ -2939,6 +2959,8 @@ public class MainActivity extends AppCompatActivity {
         }
         // 与宽视口探针互斥：开本探针前先关掉它（它会自己重载恢复页面视口）
         if (wideViewportProbeOn) stopWideViewportProbe();
+        // 与环境伪装探针互斥：开本探针前先关掉它（它会自己注销脚本并重载）
+        if (envSpoofProbeOn) stopEnvSpoofProbe();
         WebView wv = currentWebView;
         if (wv == null) {
             DiagLog.log("StatusCard", "无当前 WebView，桌面模式探针未开启");
@@ -3072,6 +3094,8 @@ public class MainActivity extends AppCompatActivity {
         }
         // 与桌面模式探针互斥：开本探针前先关掉它（它会自己恢复设置并重载）
         if (desktopProbeOn) stopDesktopModeProbe();
+        // 与环境伪装探针互斥：开本探针前先关掉它（它会自己注销脚本并重载）
+        if (envSpoofProbeOn) stopEnvSpoofProbe();
         WebView wv = currentWebView;
         if (wv == null) {
             DiagLog.log("StatusCard", "无当前 WebView，宽视口探针未开启");
@@ -3152,6 +3176,165 @@ public class MainActivity extends AppCompatActivity {
             });
         } catch (Exception e) {
             DiagLog.log("StatusCard", "宽视口探针执行异常: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 诊断版专用：第五个浮动按钮「测环境伪装」，与「抓滚动」（底距 80dp）、
+     * 「抓状态卡」（128dp）、「测桌面渲染」（176dp）、「测宽视口」（224dp）
+     * 同列再上移一档（底距 272dp），样式一致。开关式：点一次注册 document-start
+     * 伪装脚本并重载，再点一次注销并恢复。仅 DIAG 创建，正式版零变化。
+     */
+    private void setupDiagEnvSpoofButton() {
+        if (!(mainContentArea instanceof FrameLayout)) return;
+        TextView btn = new TextView(this);
+        btn.setText(EnvSpoofProbe.BUTTON_TEXT);
+        btn.setTextSize(12);
+        btn.setTextColor(Color.WHITE);
+        btn.setGravity(Gravity.CENTER);
+        btn.setPadding(dp(12), dp(7), dp(12), dp(7));
+        btn.setAlpha(0.85f);
+        btn.setElevation(dp(8));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.BOTTOM | Gravity.END;
+        lp.rightMargin = dp(16);
+        // 与「测宽视口」（底距 224dp）同列再上移一档：按钮高约 36dp + 12dp 间隔
+        lp.bottomMargin = dp(272);
+        ((FrameLayout) mainContentArea).addView(btn, lp);
+        diagEnvSpoofButton = btn;
+        refreshEnvSpoofButtonState();
+        btn.setOnClickListener(v -> toggleEnvSpoofProbe());
+    }
+
+    /** 环境伪装探针按钮的开关态外观：开启时底色变蓝，关闭时与其它探针按钮同款黑。 */
+    private void refreshEnvSpoofButtonState() {
+        if (diagEnvSpoofButton == null) return;
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(envSpoofProbeOn ? 0xB31565C0 : 0xB3000000);
+        bg.setCornerRadius(dp(16));
+        diagEnvSpoofButton.setBackground(bg);
+    }
+
+    /**
+     * 环境伪装探针开关。开启：先与桌面模式/宽视口探针互斥关掉它们；再对当前
+     * 账号 WebView 注册 document-start 伪装脚本（优先 androidx.webkit 的
+     * WebViewCompat.addDocumentStartJavaScript，只对 {@link EnvSpoofProbe#ORIGIN_RULE}
+     * 生效；设备 WebView 不支持 DOCUMENT_START_SCRIPT 特性、或注册抛异常时
+     * 退用 onPageStarted 尽早注入，见 maybeInjectEnvSpoofFallback），随后重载
+     * 当前页；重载完成由 onPageFinished 挂点触发延时自动扫描（先回读模式行，
+     * 再跑状态卡扫描）。关闭见 stopEnvSpoofProbe。状态不持久化，重启清零。
+     */
+    private void toggleEnvSpoofProbe() {
+        if (envSpoofProbeOn) {
+            stopEnvSpoofProbe();
+            return;
+        }
+        // 与桌面模式/宽视口探针互斥：开本探针前先关掉它们（各自会恢复并重载）
+        if (desktopProbeOn) stopDesktopModeProbe();
+        if (wideViewportProbeOn) stopWideViewportProbe();
+        WebView wv = currentWebView;
+        if (wv == null) {
+            DiagLog.log("StatusCard", "无当前 WebView，环境伪装探针未开启");
+            return;
+        }
+        envSpoofProbeWebView = wv;
+        envSpoofUseDocStart = WebViewFeature.isFeatureSupported(
+                WebViewFeature.DOCUMENT_START_SCRIPT);
+        envSpoofScriptHandler = null;
+        if (envSpoofUseDocStart) {
+            try {
+                envSpoofScriptHandler = WebViewCompat.addDocumentStartJavaScript(
+                        wv, EnvSpoofProbe.SPOOF_SCRIPT,
+                        Collections.singleton(EnvSpoofProbe.ORIGIN_RULE));
+            } catch (Exception e) {
+                // 注册失败退回 onPageStarted 注入通道，探针照常可用
+                envSpoofUseDocStart = false;
+                envSpoofScriptHandler = null;
+            }
+        }
+        envSpoofProbeOn = true;
+        envSpoofProbeScanArmed = true;
+        refreshEnvSpoofButtonState();
+        DiagLog.log("StatusCard", "环境伪装探针 已开启（JS 环境伪装为桌面值，通道="
+                + (envSpoofUseDocStart ? "DocumentStartScript" : "onPageStarted 注入")
+                + "），重载页面，渲染后自动扫描");
+        wv.reload();
+    }
+
+    /** 关闭环境伪装探针：注销 document-start 脚本（或解除武装）并重载，状态清零。 */
+    private void stopEnvSpoofProbe() {
+        WebView wv = envSpoofProbeWebView;
+        envSpoofProbeOn = false;
+        envSpoofProbeScanArmed = false;
+        envSpoofProbeWebView = null;
+        if (envSpoofScriptHandler != null) {
+            try {
+                envSpoofScriptHandler.remove();
+            } catch (Exception ignored) {
+                // WebView 可能已被 LRU 回收销毁，脚本注册随实例一起消失
+            }
+            envSpoofScriptHandler = null;
+        }
+        refreshEnvSpoofButtonState();
+        if (wv != null) {
+            try {
+                wv.reload();
+            } catch (Exception ignored) {
+                // WebView 可能已被 LRU 回收销毁，伪装只存在于其文档内，随实例一起消失
+            }
+        }
+        DiagLog.log("StatusCard", EnvSpoofProbe.OFF_LINE);
+    }
+
+    /**
+     * 环境伪装回退注入挂点：由各账号 WebViewClient 的 onPageStarted 调用
+     * （正式版 BuildConfig.DIAG=false，永不触发）。仅当探针开启、走的是回退
+     * 通道（设备 WebView 不支持 DocumentStartScript）且是被武装的那个
+     * WebView 时，才在此尽早把伪装脚本注进新文档；脚本本身幂等，与页面自身
+     * 脚本的先后只能尽力而为——这正是回退通道不如 document-start 的地方，
+     * 模式行的 spoof 回读会如实暴露伪装有没有落地。
+     */
+    private void maybeInjectEnvSpoofFallback(WebView view) {
+        if (!envSpoofProbeOn || envSpoofUseDocStart) return;
+        if (view != envSpoofProbeWebView) return;
+        try {
+            view.evaluateJavascript(EnvSpoofProbe.SPOOF_SCRIPT, null);
+        } catch (Exception e) {
+            DiagLog.log("StatusCard", "环境伪装探针注入异常: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 环境伪装探针的自动扫描挂点：由各账号 WebViewClient 的 onPageFinished 调用。
+     * 仅当完成的是被武装的那个 WebView 且扫描待触发时，才延时
+     * {@link EnvSpoofProbe#SCAN_DELAY_MS} 毫秒（等 React 渲染）后执行扫描。
+     */
+    private void maybeRunEnvSpoofProbeScan(WebView view) {
+        if (!envSpoofProbeOn || !envSpoofProbeScanArmed) return;
+        if (view != envSpoofProbeWebView) return;
+        envSpoofProbeScanArmed = false;
+        final WebView target = view;
+        mainHandler.postDelayed(() -> runEnvSpoofProbeScan(target),
+                EnvSpoofProbe.SCAN_DELAY_MS);
+    }
+
+    /**
+     * 延时到点后真正扫描：先回读页面所见 innerWidth / matchMedia / maxTouchPoints
+     * 与伪装成败打模式行，再对同一个 WebView 执行状态卡扫描（结果同写
+     * StatusCard 标签，紧跟在模式行之后）。延时期间探针被关闭或目标已换则放弃。
+     */
+    private void runEnvSpoofProbeScan(WebView wv) {
+        if (!envSpoofProbeOn || wv != envSpoofProbeWebView) return;
+        try {
+            wv.evaluateJavascript(EnvSpoofProbe.MODE_SCRIPT, raw -> {
+                if (!envSpoofProbeOn || wv != envSpoofProbeWebView) return;
+                String text = ScrollProbe.decodeJsStringResult(raw);
+                DiagLog.log("StatusCard", EnvSpoofProbe.formatModeLine(text));
+                executeStatusCardProbeOn(wv);
+            });
+        } catch (Exception e) {
+            DiagLog.log("StatusCard", "环境伪装探针执行异常: " + e.getClass().getSimpleName());
         }
     }
 
