@@ -252,6 +252,111 @@ public class MediaDownloadHelperTest {
         assertEquals(MediaDownloadHelper.Category.IMAGE, data.category);
     }
 
+    /** 捕获诊断钩子定案事件的假监听（用完必须卸下，避免污染其他用例） */
+    private static final class CapturingDiagListener implements MediaDownloadHelper.DiagListener {
+        int resolvedCount;
+        String fileName;
+        String mimeType;
+        String nameSource;
+        String rawName;
+
+        @Override
+        public void onDestinationResolved(String fileName, String mimeType,
+                                          String nameSource, String rawName) {
+            resolvedCount++;
+            this.fileName = fileName;
+            this.mimeType = mimeType;
+            this.nameSource = nameSource;
+            this.rawName = rawName;
+        }
+
+        @Override
+        public void onSaved(String requestedName, String actualName, boolean viaSaf) {
+        }
+    }
+
+    @Test
+    public void diagHook_reportsCdSource() {
+        CapturingDiagListener cap = new CapturingDiagListener();
+        MediaDownloadHelper.setDiagListener(cap);
+        try {
+            MediaDownloadHelper.resolveDestination(
+                    "blob:https://muse.ai/12345",
+                    "attachment; filename=\"poster.png\"",
+                    "image/png",
+                    "Muse_test");
+        } finally {
+            MediaDownloadHelper.setDiagListener(null);
+        }
+        assertEquals(1, cap.resolvedCount);
+        assertEquals("CD", cap.nameSource);
+        assertEquals("poster.png", cap.rawName);
+        assertEquals("poster.png", cap.fileName);
+        assertEquals("image/png", cap.mimeType);
+    }
+
+    @Test
+    public void diagHook_reportsRcdParamSource() {
+        CapturingDiagListener cap = new CapturingDiagListener();
+        MediaDownloadHelper.setDiagListener(cap);
+        try {
+            MediaDownloadHelper.resolveDestination(
+                    "https://bucket.s3.amazonaws.com/9f8e7d6c5b4a"
+                            + "?response-content-disposition=attachment%3B%20filename%3D%22%E6%8A%A5%E5%91%8A.pdf%22"
+                            + "&response-content-type=application%2Fpdf&X-Amz-Signature=deadbeef",
+                    null,
+                    "application/octet-stream",
+                    "Muse_test");
+        } finally {
+            MediaDownloadHelper.setDiagListener(null);
+        }
+        assertEquals(1, cap.resolvedCount);
+        assertEquals("RCD参数", cap.nameSource);
+        assertEquals("报告.pdf", cap.rawName);
+        assertEquals("报告.pdf", cap.fileName);
+    }
+
+    @Test
+    public void diagHook_reportsFilenameParamAndUrlPathSources() {
+        CapturingDiagListener cap = new CapturingDiagListener();
+        MediaDownloadHelper.setDiagListener(cap);
+        try {
+            MediaDownloadHelper.resolveDestination(
+                    "https://dl.example.com/get?id=123&filename=notes.txt",
+                    null, "application/octet-stream", "Muse_test");
+            assertEquals("filename参数", cap.nameSource);
+            assertEquals("notes.txt", cap.rawName);
+
+            MediaDownloadHelper.resolveDestination(
+                    "https://cdn.example.com/media/clip.mp4?token=abc",
+                    null, "application/octet-stream", "Muse_test");
+            assertEquals("URL路径", cap.nameSource);
+            assertEquals("clip.mp4", cap.rawName);
+            assertEquals(2, cap.resolvedCount);
+        } finally {
+            MediaDownloadHelper.setDiagListener(null);
+        }
+    }
+
+    @Test
+    public void diagHook_reportsTimestampFallbackSource() {
+        CapturingDiagListener cap = new CapturingDiagListener();
+        MediaDownloadHelper.setDiagListener(cap);
+        try {
+            MediaDownloadHelper.resolveDestination(
+                    "blob:https://muse.ai/abcdef-1234",
+                    null,
+                    "video/mp4",
+                    "Muse_test");
+        } finally {
+            MediaDownloadHelper.setDiagListener(null);
+        }
+        assertEquals(1, cap.resolvedCount);
+        assertEquals("时间戳兜底", cap.nameSource);
+        assertEquals("", cap.rawName);
+        assertEquals("Muse_test.mp4", cap.fileName);
+    }
+
     @Test
     public void formatBytes_andProgressPercent() {
         assertEquals("0 B", MediaDownloadHelper.formatBytes(-5));

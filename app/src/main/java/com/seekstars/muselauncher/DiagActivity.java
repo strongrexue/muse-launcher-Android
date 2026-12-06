@@ -25,6 +25,10 @@ import android.widget.Toast;
  * 探针、LocalProxyBridge 的桥事件、ProxyHelper 的下发规则都会汇进 DiagLog，
  * 本页滚动展示，可整段复制出来（或截图）供定位。
  *
+ * 另有「抓取页面滚动信息」：给 muse.ai 弹层面板在 WebView 里滑不动的问题量
+ * 滚动容器几何/计算样式——点它只置 ScrollProbe 待办标记并 finish，真正的探针
+ * JS 由 MainActivity.onResume 对当前账号 WebView 执行，结果同样汇进 DiagLog。
+ *
  * 界面全部代码构建，不占正式版资源；文案为诊断专用中文硬编码。
  */
 public class DiagActivity extends Activity {
@@ -92,6 +96,19 @@ public class DiagActivity extends Activity {
         row.addView(clearButton);
         root.addView(row);
 
+        // 页面滚动探针：先在 WebView 里打开滑不动的面板，再点此按钮排队，
+        // 回到 MainActivity 时对当前账号 WebView 执行探针 JS，结果进 DiagLog。
+        Button probeButton = new Button(this);
+        probeButton.setText("抓取页面滚动信息");
+        probeButton.setOnClickListener(v -> queueScrollProbe());
+        root.addView(probeButton, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView probeHint = new TextView(this);
+        probeHint.setText("滚动探针用法：先回主界面在页面里打开滑不动的面板，"
+                + "再进本页点上面按钮；返回主界面后探针自动执行，重开本页看日志（标签 ScrollProbe）。");
+        probeHint.setTextSize(11);
+        root.addView(probeHint);
+
         scrollView = new ScrollView(this);
         logView = new TextView(this);
         logView.setTypeface(Typeface.MONOSPACE);
@@ -130,6 +147,15 @@ public class DiagActivity extends Activity {
                     + "，生效代理: " + ProxyChecker.describe(effective.proxy)
                     + "（来源: " + sourceName(effective.source) + "）");
         }, "diag-context").start();
+    }
+
+    /** 「抓取页面滚动信息」：置静态待办标记并返回主界面，MainActivity.onResume 消费标记执行探针 */
+    private void queueScrollProbe() {
+        ScrollProbe.request();
+        DiagLog.log("ScrollProbe", "已排队：回主界面后对当前账号 WebView 执行滚动探针");
+        Toast.makeText(this, "已排队，返回主界面后自动抓取；再回本页看日志",
+                Toast.LENGTH_LONG).show();
+        finish();
     }
 
     /** 「检测当前账号代理」：先记网络类型，再对生效代理跑 ProxyChecker 全流程 */

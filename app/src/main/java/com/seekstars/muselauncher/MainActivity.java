@@ -95,6 +95,7 @@ import androidx.webkit.WebViewFeature;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -120,6 +121,32 @@ public class MainActivity extends AppCompatActivity {
     private static final long POPUP_BRIDGE_TIMEOUT_MS = 15000;
     /** muse.ai 登录会话 cookie（httpOnly）。匿名访问只会落下 hatch_native_auth_* 等流程 cookie。 */
     private static final String AUTH_COOKIE_MARKER = "hatch_sess=";
+
+    static {
+        if (BuildConfig.DIAG) {
+            // 诊断构建专属：把下载命名链路的定案/落盘核对转写进 DiagLog（标签 Download）。
+            // 钩子参数在 MediaDownloadHelper 侧已截断、不含签名参数值，此处只拼行。
+            MediaDownloadHelper.setDiagListener(new MediaDownloadHelper.DiagListener() {
+                @Override
+                public void onDestinationResolved(String fileName, String mimeType,
+                                                  String nameSource, String rawName) {
+                    DiagLog.log("Download", "定案: 名=" + fileName
+                            + " | mime=" + mimeType
+                            + " | 来源=" + nameSource
+                            + " | rawName=" + rawName);
+                }
+
+                @Override
+                public void onSaved(String requestedName, String actualName, boolean viaSaf) {
+                    boolean same = requestedName != null && requestedName.equals(actualName);
+                    DiagLog.log("Download", "落盘核对[" + (viaSaf ? "SAF" : "MediaStore")
+                            + "]: 请求名=" + requestedName
+                            + " | 实际名=" + actualName
+                            + (same ? " | 一致" : " | 不一致(存储层改名)"));
+                }
+            });
+        }
+    }
 
     private AccountsStore store;
     /** 网络变化时重新解析当前账号的生效代理（家里/外面自动切换） */
@@ -2670,6 +2697,37 @@ public class MainActivity extends AppCompatActivity {
         refreshLogged(false);
         resolveCurrentAccountProxy();
         startPendingPolling();
+        if (BuildConfig.DIAG) maybeRunScrollProbeDiag();
+    }
+
+    /**
+     * 诊断版专用：消费 DiagActivity 排队的页面滚动探针——对当前账号 WebView 执行
+     * ScrollProbe.SCRIPT，把面板滚动容器的几何/计算样式/程序滚动结果逐行写进
+     * DiagLog（标签 ScrollProbe）。正式版 BuildConfig.DIAG=false，永不触发。
+     */
+    private void maybeRunScrollProbeDiag() {
+        if (!ScrollProbe.consume()) return;
+        WebView wv = currentWebView;
+        if (wv == null) {
+            DiagLog.log("ScrollProbe", "无当前 WebView，探针未执行");
+            return;
+        }
+        DiagLog.log("ScrollProbe", "开始抓取当前页面滚动信息");
+        try {
+            wv.evaluateJavascript(ScrollProbe.SCRIPT, raw -> {
+                String text = ScrollProbe.decodeJsStringResult(raw);
+                if (text == null || text.isEmpty()) {
+                    DiagLog.log("ScrollProbe", "探针无结果");
+                    return;
+                }
+                for (String line : ScrollProbe.splitForLog(text)) {
+                    DiagLog.log("ScrollProbe", line);
+                }
+                DiagLog.log("ScrollProbe", "抓取完成，去诊断页看日志");
+            });
+        } catch (Exception e) {
+            DiagLog.log("ScrollProbe", "探针执行异常: " + e.getClass().getSimpleName());
+        }
     }
 
     @Override
@@ -3042,9 +3100,59 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    /**
+     * 诊断用 URL 摘要：只记 scheme + host + 路径最后一段 + 查询参数名列表，
+     * 绝不记 query 的值（签名参数不能进日志）。仅 BuildConfig.DIAG 路径调用。
+     */
+    private static String describeUrlForDiag(String url) {
+        if (url == null || url.isEmpty()) return "(空)";
+        if (url.regionMatches(true, 0, "data:", 0, 5)) {
+            int comma = url.indexOf(',');
+            String meta = comma > 5 ? url.substring(5, comma) : "";
+            return "data:(" + meta + ", 共" + url.length() + "字符)";
+        }
+        boolean blob = url.regionMatches(true, 0, "blob:", 0, 5);
+        String target = blob ? url.substring(5) : url;
+        try {
+            URI u = URI.create(target.trim());
+            StringBuilder sb = new StringBuilder();
+            if (blob) sb.append("blob:");
+            sb.append(u.getScheme() == null ? "?" : u.getScheme()).append("://");
+            sb.append(u.getHost() == null ? "?" : u.getHost());
+            String path = u.getPath();
+            if (path != null && !path.isEmpty()) {
+                int slash = path.lastIndexOf('/');
+                sb.append("/…/").append(slash >= 0 ? path.substring(slash + 1) : path);
+            }
+            String rawQuery = u.getRawQuery();
+            if (rawQuery != null && !rawQuery.isEmpty()) {
+                List<String> names = new ArrayList<>();
+                for (String pair : rawQuery.split("&")) {
+                    int eq = pair.indexOf('=');
+                    names.add(eq >= 0 ? pair.substring(0, eq) : pair);
+                }
+                sb.append(" ?参数名=").append(names);
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "(不可解析的URL, len=" + url.length() + ")";
+        }
+    }
+
+    /** 诊断用截断：Content-Disposition 原文进日志的上限（文件名头，安全） */
+    private static String truncateForDiag(String s, int max) {
+        if (s == null) return "(无)";
+        return s.length() <= max ? s : s.substring(0, max) + "…";
+    }
+
     private void handleWebDownload(WebView view, long accountId, String url,
                                    String userAgent, String contentDisposition, String mimeType) {
         if (url == null || url.trim().isEmpty()) return;
+        if (BuildConfig.DIAG) {
+            DiagLog.log("Download", "入口 handleWebDownload: url=" + describeUrlForDiag(url)
+                    + " | CD=" + truncateForDiag(contentDisposition, 200)
+                    + " | mime=" + (mimeType == null ? "(无)" : mimeType));
+        }
         final String customTreeUri = store != null ? store.getDownloadTreeUri() : "";
         MediaDownloadHelper.Destination preview = MediaDownloadHelper.resolveDestination(
                 url, contentDisposition, mimeType, null);
@@ -3217,6 +3325,13 @@ public class MainActivity extends AppCompatActivity {
         public void onBegin(String token, String contentType, String contentDisposition, long length) {
             WebDownloadSession session = activeWebDownloads.get(token);
             if (session == null || session.cancelled) return;
+            if (BuildConfig.DIAG) {
+                // 记 fetch 实际回的头（入参原值），与 handleWebDownload 入口的 WebView 口径对照
+                DiagLog.log("Download", "onBegin: url=" + describeUrlForDiag(session.url)
+                        + " | ct=" + (contentType == null ? "(无)" : contentType)
+                        + " | CD=" + truncateForDiag(contentDisposition, 200)
+                        + " | len=" + length);
+            }
             session.totalBytes = Math.max(0L, length);
             downloadExecutor.execute(() -> {
                 if (session.cancelled || !activeWebDownloads.containsKey(token)) return;

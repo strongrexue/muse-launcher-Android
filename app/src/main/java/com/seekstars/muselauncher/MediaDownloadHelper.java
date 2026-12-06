@@ -97,11 +97,13 @@ public final class MediaDownloadHelper {
         private final boolean isSaf;
         private final boolean customDirFallback;
         private final String scanFilePath;
+        /** 向存储层申请的原始文件名（SAF 路径下 destination.fileName 已是创建时回读的实际名，故另存请求名供 commit 后核对） */
+        private final String requestedFileName;
         private boolean finished;
 
         PendingMedia(Context appContext, ContentResolver resolver, Uri uri, OutputStream out,
                      Destination destination, boolean isSaf, boolean customDirFallback,
-                     String scanFilePath) {
+                     String scanFilePath, String requestedFileName) {
             this.appContext = appContext;
             this.resolver = resolver;
             this.uri = uri;
@@ -110,6 +112,7 @@ public final class MediaDownloadHelper {
             this.isSaf = isSaf;
             this.customDirFallback = customDirFallback;
             this.scanFilePath = scanFilePath;
+            this.requestedFileName = requestedFileName;
         }
 
         public SavedMedia commit() throws IOException {
@@ -135,7 +138,20 @@ public final class MediaDownloadHelper {
                 } catch (Exception ignored) {
                 }
             }
+            fireSavedDiag();
             return new SavedMedia(uri, destination, isSaf, customDirFallback);
+        }
+
+        /** 诊断打点：落盘完成后回读存储层实际显示名，与请求名对照（无监听时零开销） */
+        private void fireSavedDiag() {
+            DiagListener l = diagListener;
+            if (l == null) return;
+            try {
+                String actual = queryDisplayName(resolver, uri, destination.fileName);
+                l.onSaved(requestedFileName, actual, isSaf);
+            } catch (Exception ignored) {
+                // 诊断回调绝不影响下载主流程
+            }
         }
 
         public void abort() {
@@ -283,14 +299,61 @@ public final class MediaDownloadHelper {
     private MediaDownloadHelper() {
     }
 
+    // ---------- 诊断监听（可选钩子，默认 null = 零开销、零行为变化） ----------
+
+    /**
+     * 下载命名链路的诊断事件监听。默认不安装（null），本类保持「不打任何日志」的
+     * 原口径；仅诊断构建由 MainActivity 安装，把事件转写进 DiagLog（标签 Download）。
+     * 回调参数均为普通字符串（rawName 在本类侧已截断到 120 字符），不含任何签名
+     * 参数值；回调异常被本类吞掉，绝不影响下载主流程。
+     */
+    public interface DiagListener {
+        /** resolveDestination 定案：最终文件名、最终 MIME、名字来源、原始 rawName（截断 120） */
+        void onDestinationResolved(String fileName, String mimeType, String nameSource, String rawName);
+
+        /**
+         * commit 落盘后回读的实际显示名核对：requestedName 是向存储层申请的名字，
+         * actualName 是 MediaStore/SAF 落盘后回读到的实际显示名；
+         * 两者不一致即说明是系统存储层改的名，而非命名环节丢的。
+         */
+        void onSaved(String requestedName, String actualName, boolean viaSaf);
+    }
+
+    private static volatile DiagListener diagListener;
+
+    /** 安装/卸下诊断监听（传 null 卸下）。仅诊断构建会安装。 */
+    public static void setDiagListener(DiagListener listener) {
+        diagListener = listener;
+    }
+
+    private static String truncateDiag(String s, int max) {
+        if (s == null) return "";
+        return s.length() <= max ? s : s.substring(0, max) + "…";
+    }
+
+    private static void fireDestinationResolved(String fileName, String mimeType,
+                                                String nameSource, String rawName) {
+        DiagListener l = diagListener;
+        if (l == null) return;
+        try {
+            l.onDestinationResolved(fileName, mimeType, nameSource, truncateDiag(rawName, 120));
+        } catch (Exception ignored) {
+            // 诊断回调绝不影响下载主流程
+        }
+    }
+
     /** 根据 URL、Content-Disposition、MIME 推导最终保存位置（目录 + 归一化 MIME + 合法文件名） */
     public static Destination resolveDestination(String url, String contentDisposition,
                                                  String rawMimeType, String defaultStem) {
-        String rawName = extractFileName(url, contentDisposition);
+        FileNameHit hit = extractFileNameHit(url, contentDisposition);
+        String rawName = hit.name;
         String mime = resolveMimeType(url, rawName, rawMimeType);
         String stem = (defaultStem != null && !defaultStem.isEmpty())
                 ? defaultStem : defaultTimestampStem();
-        String finalName = ensureExtension(sanitizeFileName(rawName, stem), mime);
+        String sanitized = sanitizeFileName(rawName, stem);
+        // sanitize 兜底回 stem（原名是 "download" 或清洗后为空）时，名字实际来自时间戳
+        String nameSource = sanitized.equals(stem) ? SOURCE_TIMESTAMP : hit.source;
+        String finalName = ensureExtension(sanitized, mime);
         if (extensionOf(finalName) == null) {
             // 所有信号用尽仍无后缀：补 .bin，绝不落一个无后缀文件
             // （已有未知后缀的名字 extensionOf 非空，保持原样不动）
@@ -308,7 +371,9 @@ public final class MediaDownloadHelper {
         } else {
             relPath = "Download/Muse";
         }
-        return new Destination(cat, relPath, mime, finalName);
+        Destination dest = new Destination(cat, relPath, mime, finalName);
+        fireDestinationResolved(finalName, mime, nameSource, rawName);
+        return dest;
     }
 
     public static Category classifyCategory(String mimeType) {
@@ -355,25 +420,57 @@ public final class MediaDownloadHelper {
         return "application/octet-stream";
     }
 
+    // 名字来源标签（诊断打点口径，与 DiagLog 里的一行摘要共用这套字面量）
+    static final String SOURCE_CD = "CD";
+    static final String SOURCE_RCD_PARAM = "RCD参数";
+    static final String SOURCE_FILENAME_PARAM = "filename参数";
+    static final String SOURCE_DOWNLOAD_PARAM = "download参数";
+    static final String SOURCE_NAME_PARAM = "name参数";
+    static final String SOURCE_URL_PATH = "URL路径";
+    static final String SOURCE_TIMESTAMP = "时间戳兜底";
+
+    /** 文件名提取结果：名字 + 命中的来源（name 为 null 表示全未命中，最终走时间戳兜底） */
+    static final class FileNameHit {
+        final String name;
+        final String source;
+
+        FileNameHit(String name, String source) {
+            this.name = name;
+            this.source = source;
+        }
+    }
+
     static String extractFileName(String url, String contentDisposition) {
+        return extractFileNameHit(url, contentDisposition).name;
+    }
+
+    /** extractFileName 的带来源版本：优先级次序与原实现逐字一致，仅多带出命中的来源 */
+    static FileNameHit extractFileNameHit(String url, String contentDisposition) {
         // 1) 响应头 Content-Disposition（最高优先，口径不变）
         String fromHeader = fileNameFromContentDisposition(contentDisposition);
-        if (fromHeader != null) return fromHeader;
+        if (fromHeader != null) return new FileNameHit(fromHeader, SOURCE_CD);
         // 2) 对象存储签名链接：真实 CD 整体 URL 编码后放在查询参数里，
         //    解码一次即还原成响应头形态，复用同一套匹配逻辑
         String fromQueryCd = fileNameFromContentDisposition(
                 queryParam(url, "response-content-disposition"));
-        if (fromQueryCd != null) return fromQueryCd;
+        if (fromQueryCd != null) return new FileNameHit(fromQueryCd, SOURCE_RCD_PARAM);
         // 3) 显式文件名查询参数（部分下载服务用 filename=/download=/name= 传名）
-        for (String key : new String[]{"filename", "download", "name"}) {
-            String v = queryParam(url, key);
+        String[][] paramSources = {
+                {"filename", SOURCE_FILENAME_PARAM},
+                {"download", SOURCE_DOWNLOAD_PARAM},
+                {"name", SOURCE_NAME_PARAM},
+        };
+        for (String[] ps : paramSources) {
+            String v = queryParam(url, ps[0]);
             if (v != null) {
                 String base = baseNameOnly(v);
-                if (base != null) return base;
+                if (base != null) return new FileNameHit(base, ps[1]);
             }
         }
         // 4) URL 路径最后一段（既有兜底）
-        return extractUrlPathName(url);
+        String pathName = extractUrlPathName(url);
+        if (pathName != null) return new FileNameHit(pathName, SOURCE_URL_PATH);
+        return new FileNameHit(null, SOURCE_TIMESTAMP);
     }
 
     /** 从一段 Content-Disposition 文本里按 filename* > filename="..." > filename=... 取文件名 */
@@ -816,7 +913,7 @@ public final class MediaDownloadHelper {
                     : (base + "/" + primaryRel + "/" + actualName);
         }
         return new PendingMedia(ctx.getApplicationContext(), resolver, createdUri, out,
-                effective, true, false, scanPath);
+                effective, true, false, scanPath, dest.fileName);
     }
 
     private static String queryDisplayName(ContentResolver resolver, Uri uri, String fallback) {
@@ -871,7 +968,7 @@ public final class MediaDownloadHelper {
             throw new IOException("MediaStore openOutputStream returned null");
         }
         return new PendingMedia(ctx.getApplicationContext(), resolver, itemUri, out,
-                dest, false, customDirFallback, null);
+                dest, false, customDirFallback, null, dest.fileName);
     }
 
     /**
