@@ -10,7 +10,7 @@ package com.seekstars.muselauncher;
  * 本脚本每秒只读检查一次页面，把 {working, taskText, nativeCard, iw} 经
  * MuseCharm 桥回传宿主，驱动原生悬浮卡的忙闲切换。iw = 页面
  * window.innerWidth（debug25 加报）：宿主给旁聊页上宽布局后，用它在
- * DIAG 日志里确认布局宽度真的到了 ~768、真卡是否随之出现。
+ * DIAG 日志里确认布局宽度真的到了目标宽（现 1024）、真卡是否随之出现。
  *
  * 判定口径：
  * - 任务胶囊：class 含 bg-fill-blur-thick 且 rounded-full、文本非空，
@@ -20,11 +20,21 @@ package com.seekstars.muselauncher;
  * - 无胶囊时找「停止生成」类控件（button/[role=button] 的 aria-label
  *   或文本含 停止|Stop 且可见）→ working=true、taskText 为空；
  * - nativeCard：页面里存在 class 含 status-avatar 的元素（平台哪天自己
- *   渲染了卡，原生悬浮卡靠这条让位）。
+ *   渲染了卡，原生悬浮卡靠这条让位）；
+ * - panelOpen（debug29）：状态屏面板是否打开——存在可见的
+ *   fixed/absolute 弹层（class token 或 computed position 判定）且其
+ *   文本同时含「预定任务」与「审批」，或存在可见的 role=dialog 弹层
+ *   且其文本含「预定任务」。命中多个时取面积最小的一个作面板容器
+ *   （全屏遮罩之类的大包装层同样含关键词，取最小才框得住面板本
+ *   体），其 getBoundingClientRect（CSS px）随回传带出（panelRectL/
+ *   T/W/H），供宿主做取景放大。宿主靠 panelOpen 的开→关跳变退出
+ *   面板模式。
  *
- * 回传纪律：状态签名（working|taskText|nativeCard|threadId|iw）变化才发，
- * 另加 15 秒心跳防丢；SPA 切到别的旁聊会因 threadId 入签名自动重发，
- * 宽布局开/关引起 innerWidth 变化也会因 iw 入签名立即重发。
+ * 回传纪律：状态签名（working|taskText|nativeCard|threadId|iw|
+ * panelOpen）变化才发，另加 15 秒心跳防丢；SPA 切到别的旁聊会因
+ * threadId 入签名自动重发，宽布局开/关引起 innerWidth 变化也会因
+ * iw 入签名立即重发。面板 rect 不入签名（打开瞬间的动画会让 rect
+ * 抖动，避免连发；rect 随 panelOpen 翻转的那一发带出即可）。
  * 非真实旁聊页（主页、/thread/new 等）永不回传。脚本全程只读，不改
  * 页面 DOM/样式，与 TaskProbeHelper 同性质。
  *
@@ -34,7 +44,7 @@ package com.seekstars.muselauncher;
  */
 public final class ThreadActivityProbe {
 
-    public static final String SCRIPT_VERSION = "1.0-launcher";
+    public static final String SCRIPT_VERSION = "1.1-launcher";
 
     private ThreadActivityProbe() {
     }
@@ -53,7 +63,7 @@ public final class ThreadActivityProbe {
         sb.append("(function () {\n");
         sb.append("  'use strict';\n");
         sb.append("\n");
-        sb.append("  var VERSION = '1.0-launcher';\n");
+        sb.append("  var VERSION = '1.1-launcher';\n");
         sb.append("  if (window.__museThreadActivity && window.__museThreadActivity.version === VERSION) {\n");
         sb.append("    return;\n");
         sb.append("  }\n");
@@ -149,6 +159,51 @@ public final class ThreadActivityProbe {
         sb.append("    try { return !!document.querySelector('[class*=\"status-avatar\"]'); } catch (e) { return false; }\n");
         sb.append("  }\n");
         sb.append("\n");
+        sb.append("  // 弹层定位判定：class token 含 fixed/absolute（Tailwind 口径），\n");
+        sb.append("  // 或 computed position 为 fixed/absolute（兜底）\n");
+        sb.append("  function isOverlayPos(e) {\n");
+        sb.append("    var c = ' ' + cls(e) + ' ';\n");
+        sb.append("    if (c.indexOf(' fixed ') >= 0 || c.indexOf(' absolute ') >= 0) return true;\n");
+        sb.append("    try {\n");
+        sb.append("      if (window.getComputedStyle) {\n");
+        sb.append("        var p = window.getComputedStyle(e).position;\n");
+        sb.append("        return p === 'fixed' || p === 'absolute';\n");
+        sb.append("      }\n");
+        sb.append("    } catch (err) {}\n");
+        sb.append("    return false;\n");
+        sb.append("  }\n");
+        sb.append("\n");
+        sb.append("  // 状态屏面板检测（debug29）：可见弹层文本同时含「预定任务」+「审批」，\n");
+        sb.append("  // 或 role=dialog 可见弹层含「预定任务」；命中多个取面积最小者为面板\n");
+        sb.append("  // 容器，返回其 rect（CSS px）；无命中返回 null\n");
+        sb.append("  function panelInfo() {\n");
+        sb.append("    var cands;\n");
+        sb.append("    try {\n");
+        sb.append("      cands = document.querySelectorAll('[role=\"dialog\"], [data-state=\"open\"], [class*=\"fixed\"], [class*=\"absolute\"]');\n");
+        sb.append("    } catch (e) { return null; }\n");
+        sb.append("    var best = null;\n");
+        sb.append("    var bestArea = Infinity;\n");
+        sb.append("    for (var i = 0; i < cands.length; i++) {\n");
+        sb.append("      var e = cands[i];\n");
+        sb.append("      if (!isVisibleEl(e)) continue;\n");
+        sb.append("      var r = e.getBoundingClientRect();\n");
+        sb.append("      if (!r || r.width < 120 || r.height < 120) continue;\n");
+        sb.append("      var txt = norm(e.textContent);\n");
+        sb.append("      if (txt.indexOf('预定任务') < 0) continue;\n");
+        sb.append("      var isDlg = false;\n");
+        sb.append("      try { isDlg = e.getAttribute('role') === 'dialog'; } catch (err) {}\n");
+        sb.append("      if (!isDlg) {\n");
+        sb.append("        if (txt.indexOf('审批') < 0) continue;\n");
+        sb.append("        if (!isOverlayPos(e)) continue;\n");
+        sb.append("      }\n");
+        sb.append("      var area = r.width * r.height;\n");
+        sb.append("      if (area < bestArea) { bestArea = area; best = r; }\n");
+        sb.append("    }\n");
+        sb.append("    if (!best) return null;\n");
+        sb.append("    return { l: Math.round(best.left), t: Math.round(best.top),\n");
+        sb.append("      w: Math.round(best.width), h: Math.round(best.height) };\n");
+        sb.append("  }\n");
+        sb.append("\n");
         sb.append("  function tick() {\n");
         sb.append("    if (!running) return;\n");
         sb.append("    var id = threadId();\n");
@@ -159,12 +214,17 @@ public final class ThreadActivityProbe {
         sb.append("    else if (hasStopButton()) working = true;\n");
         sb.append("    var nc = nativeCardPresent();\n");
         sb.append("    var iw = window.innerWidth || 0;\n");
-        sb.append("    var sig = (working ? '1' : '0') + '|' + (taskText || '') + '|' + (nc ? '1' : '0') + '|' + id + '|' + iw;\n");
+        sb.append("    var panel = panelInfo();\n");
+        sb.append("    var po = !!panel;\n");
+        sb.append("    var sig = (working ? '1' : '0') + '|' + (taskText || '') + '|' + (nc ? '1' : '0') + '|' + id + '|' + iw + '|' + (po ? '1' : '0');\n");
         sb.append("    var now = Date.now();\n");
         sb.append("    if (sig !== lastSig || now - lastSentAt >= HEARTBEAT_MS) {\n");
         sb.append("      lastSig = sig;\n");
         sb.append("      lastSentAt = now;\n");
-        sb.append("      emit({ working: working, taskText: taskText, nativeCard: nc, iw: iw });\n");
+        sb.append("      emit({ working: working, taskText: taskText, nativeCard: nc, iw: iw,\n");
+        sb.append("        panelOpen: po,\n");
+        sb.append("        panelRectL: panel ? panel.l : 0, panelRectT: panel ? panel.t : 0,\n");
+        sb.append("        panelRectW: panel ? panel.w : 0, panelRectH: panel ? panel.h : 0 });\n");
         sb.append("    }\n");
         sb.append("  }\n");
         sb.append("\n");

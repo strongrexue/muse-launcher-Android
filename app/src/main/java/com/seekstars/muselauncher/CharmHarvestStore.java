@@ -180,6 +180,13 @@ public final class CharmHarvestStore {
         public final String url;
         /** 页面 window.innerWidth（debug25：验宽布局是否真生效；旧脚本不带此字段时为 0） */
         public final int innerWidth;
+        /** 状态屏面板是否打开（debug29：探针检测页内弹层；旧脚本不带此字段时为 false） */
+        public final boolean panelOpen;
+        /** 面板容器 rect（CSS px，debug29 取景放大用；面板未开或旧脚本时全 0） */
+        public final int panelRectL;
+        public final int panelRectT;
+        public final int panelRectW;
+        public final int panelRectH;
 
         ParsedActivity(boolean working, String taskText, boolean nativeCard, String url) {
             this(working, taskText, nativeCard, url, 0);
@@ -187,11 +194,22 @@ public final class CharmHarvestStore {
 
         ParsedActivity(boolean working, String taskText, boolean nativeCard, String url,
                        int innerWidth) {
+            this(working, taskText, nativeCard, url, innerWidth, false, 0, 0, 0, 0);
+        }
+
+        ParsedActivity(boolean working, String taskText, boolean nativeCard, String url,
+                       int innerWidth, boolean panelOpen,
+                       int panelRectL, int panelRectT, int panelRectW, int panelRectH) {
             this.working = working;
             this.taskText = taskText == null ? "" : taskText;
             this.nativeCard = nativeCard;
             this.url = url == null ? "" : url;
             this.innerWidth = innerWidth;
+            this.panelOpen = panelOpen;
+            this.panelRectL = panelRectL;
+            this.panelRectT = panelRectT;
+            this.panelRectW = panelRectW;
+            this.panelRectH = panelRectH;
         }
     }
 
@@ -249,12 +267,21 @@ public final class CharmHarvestStore {
         Object working = obj.opt("working");
         if (!(working instanceof Boolean)) return null;
         Object iw = obj.opt("iw");
+        Object prL = obj.opt("panelRectL");
+        Object prT = obj.opt("panelRectT");
+        Object prW = obj.opt("panelRectW");
+        Object prH = obj.opt("panelRectH");
         return new ParsedActivity(
                 (Boolean) working,
                 optStringStrict(obj, "taskText"),
                 Boolean.TRUE.equals(obj.opt("nativeCard")),
                 optStringStrict(obj, "url"),
-                iw instanceof Number ? ((Number) iw).intValue() : 0);
+                iw instanceof Number ? ((Number) iw).intValue() : 0,
+                Boolean.TRUE.equals(obj.opt("panelOpen")),
+                prL instanceof Number ? ((Number) prL).intValue() : 0,
+                prT instanceof Number ? ((Number) prT).intValue() : 0,
+                prW instanceof Number ? ((Number) prW).intValue() : 0,
+                prH instanceof Number ? ((Number) prH).intValue() : 0);
     }
 
     static JSONObject parseCharmObject(String json, String kind) {

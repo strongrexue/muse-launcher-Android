@@ -133,6 +133,24 @@ public class CharmHarvestStoreTest {
         assertNotNull(wide);
         assertEquals(768, wide.innerWidth);
         assertTrue(wide.nativeCard);
+        // 旧脚本不带面板字段 → panelOpen 缺省 false、rect 全 0
+        assertFalse(wide.panelOpen);
+        assertEquals(0, wide.panelRectL);
+        assertEquals(0, wide.panelRectW);
+
+        // debug29：面板打开 + rect（取景放大用）完整解析
+        CharmHarvestStore.ParsedActivity panel = CharmHarvestStore.parseActivityJson(
+                "{\"__museCharm\":true,\"kind\":\"activity\",\"working\":false,"
+                        + "\"taskText\":\"\",\"nativeCard\":true,\"iw\":1280,"
+                        + "\"panelOpen\":true,\"panelRectL\":880,\"panelRectT\":0,"
+                        + "\"panelRectW\":400,\"panelRectH\":866,"
+                        + "\"url\":\"https://muse.ai/thread/abc\"}");
+        assertNotNull(panel);
+        assertTrue(panel.panelOpen);
+        assertEquals(880, panel.panelRectL);
+        assertEquals(0, panel.panelRectT);
+        assertEquals(400, panel.panelRectW);
+        assertEquals(866, panel.panelRectH);
 
         // working 缺失/非布尔 → 拒绝（避免把坏消息当空闲）
         assertNull(CharmHarvestStore.parseActivityJson(

@@ -43,7 +43,7 @@ public class WideLayoutHelperTest {
     @Test
     public void computeFactor_phoneNeedsBoostTo1280() {
         double f = WideLayoutHelper.computeFactor(1080, 2.625f);
-        // 1280 / (1080/2.625) ≈ 3.1111
+        // 1280 / (1080/2.625) ≈ 3.1111（debug29 回到 debug27 实证口径）
         assertEquals(3.1111, f, 0.001);
         assertTrue(f > 1.0);
     }
@@ -111,6 +111,99 @@ public class WideLayoutHelperTest {
                 WideLayoutHelper.isWideApplied(0.321f)));
         assertFalse(WideLayoutHelper.shouldHideCard(
                 WideLayoutHelper.isWideApplied(1.0f)));
+    }
+
+    // ---------- debug29：布局宽度应用判据（取景放大不干扰） ----------
+
+    @Test
+    public void isWideLayoutApplied_explicitPxWidthOnly() {
+        // 应用分支写入的明确像素宽（用户机 1080×3.1111 ≈ 3360）
+        assertTrue(WideLayoutHelper.isWideLayoutApplied(3360));
+        assertTrue(WideLayoutHelper.isWideLayoutApplied(1));
+        // MATCH_PARENT(-1) / WRAP_CONTENT(-2) / 未设(0) 都不算应用
+        assertFalse(WideLayoutHelper.isWideLayoutApplied(-1));
+        assertFalse(WideLayoutHelper.isWideLayoutApplied(-2));
+        assertFalse(WideLayoutHelper.isWideLayoutApplied(0));
+    }
+
+    // ---------- debug29 面板模式：状态进/出判定 ----------
+
+    @Test
+    public void shouldEnterPanelMode_onlyRealThreadAndNotAlreadyIn() {
+        String t = "https://muse.ai/thread/aa23d52d-8483-4b7f-b559-b2408673ae06";
+        assertTrue(WideLayoutHelper.shouldEnterPanelMode(t, false));
+        // 已在面板模式不重复进入
+        assertFalse(WideLayoutHelper.shouldEnterPanelMode(t, true));
+        // 非真实旁聊（主页/new/外站/空）不进入
+        assertFalse(WideLayoutHelper.shouldEnterPanelMode("https://muse.ai/", false));
+        assertFalse(WideLayoutHelper.shouldEnterPanelMode("https://muse.ai/thread/new", false));
+        assertFalse(WideLayoutHelper.shouldEnterPanelMode(null, false));
+    }
+
+    @Test
+    public void shouldExitOnUrlChange_onlyWhenThreadChanges() {
+        String tid = "aa23d52d-8483-4b7f-b559-b2408673ae06";
+        String same = "https://muse.ai/thread/" + tid;
+        // 同旁聊（含带 query 的同路径）不退出
+        assertFalse(WideLayoutHelper.shouldExitOnUrlChange(tid, same));
+        assertFalse(WideLayoutHelper.shouldExitOnUrlChange(tid, same + "?from=panel"));
+        // 跳到别的旁聊 / 回主页 / 新建页 / 外站 → 退出
+        assertTrue(WideLayoutHelper.shouldExitOnUrlChange(tid,
+                "https://muse.ai/thread/bb34e52d-8483-4b7f-b559-b2408673ae06"));
+        assertTrue(WideLayoutHelper.shouldExitOnUrlChange(tid, "https://muse.ai/"));
+        assertTrue(WideLayoutHelper.shouldExitOnUrlChange(tid, "https://muse.ai/thread/new"));
+        assertTrue(WideLayoutHelper.shouldExitOnUrlChange(tid, "https://example.com/"));
+        assertTrue(WideLayoutHelper.shouldExitOnUrlChange(tid, null));
+        // 没有进入时的 threadId（异常态）不误退
+        assertFalse(WideLayoutHelper.shouldExitOnUrlChange(null, "https://muse.ai/"));
+        assertFalse(WideLayoutHelper.shouldExitOnUrlChange("", "https://muse.ai/"));
+    }
+
+    // ---------- debug29 取景放大：缩放/平移换算 ----------
+
+    @Test
+    public void frameScale_panelAboutScreenWidthIsNearOne() {
+        double f = WideLayoutHelper.computeFactor(1080, 2.625f); // ≈3.1111
+        double screenCss = WideLayoutHelper.cssWidthNow(1080, 2.625f); // ≈411.43
+        // 面板宽 400 CSS px（官方 App 全屏面板在桌面布局里的边栏宽度量级）
+        // → scale2 = 411.43/400 ≈ 1.029，接近 1:1 原大
+        assertEquals(411.43 / 400, WideLayoutHelper.frameScale(400, screenCss, f), 0.001);
+    }
+
+    @Test
+    public void frameScale_clampsBothEnds() {
+        double f = WideLayoutHelper.computeFactor(1080, 2.625f);
+        double screenCss = WideLayoutHelper.cssWidthNow(1080, 2.625f);
+        // 面板很窄（200）→ 原始 2.057 过放，钳到上限 1.6
+        assertEquals(1.6, WideLayoutHelper.frameScale(200, screenCss, f), 0.0);
+        assertEquals(WideLayoutHelper.FRAME_SCALE_MAX,
+                WideLayoutHelper.frameScale(200, screenCss, f), 0.0);
+        // 面板比布局还宽（2000 > 1280）→ 原始 0.206，钳到下限 1/factor（不比宽布局更小）
+        assertEquals(1.0 / f, WideLayoutHelper.frameScale(2000, screenCss, f), 0.0001);
+        // 入参非法 → 退回宽布局缩放本身
+        assertEquals(1.0 / f, WideLayoutHelper.frameScale(0, screenCss, f), 0.0001);
+        assertEquals(1.0 / f, WideLayoutHelper.frameScale(400, 0, f), 0.0001);
+    }
+
+    @Test
+    public void frameTranslation_alignsPanelEdgeToScreenOrigin() {
+        double f = WideLayoutHelper.computeFactor(1080, 2.625f);
+        double screenCss = WideLayoutHelper.cssWidthNow(1080, 2.625f);
+        double s = WideLayoutHelper.frameScale(400, screenCss, f);
+        float density = 2.625f;
+        // 右侧边栏面板：left=880, top=100（1280 布局口径）
+        float tx = WideLayoutHelper.frameTranslation(880, s, density);
+        float ty = WideLayoutHelper.frameTranslation(100, s, density);
+        // 换算自检：屏幕坐标 = CSS坐标 × density × scale + translation
+        // 左缘 → 0、上缘 → 0、右缘 → 恰好屏幕物理宽 1080
+        assertEquals(0.0, 880 * density * s + tx, 0.5);
+        assertEquals(0.0, 100 * density * s + ty, 0.5);
+        assertEquals(1080.0, (880 + 400) * density * s + tx, 0.5);
+        // 已知数值：tx ≈ -2376、ty ≈ -270
+        assertEquals(-2376.0, tx, 1.0);
+        assertEquals(-270.0, ty, 1.0);
+        // density 非法 → 不平移
+        assertEquals(0f, WideLayoutHelper.frameTranslation(880, s, 0f), 0.0f);
     }
 
     // ---------- debug26：文字缩放应用/恢复 ----------

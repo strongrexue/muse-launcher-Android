@@ -73,14 +73,18 @@ public final class CharmHarvestHelper {
     }
 
     /**
-     * 悬浮卡点击的页内触发脚本（debug24）：用户点悬浮卡时宿主对
-     * **当前旁聊页**执行本脚本，全程不离开旁聊页——
+     * 悬浮卡点击的页内触发脚本（debug24 立框架，debug29 改 step1
+     * 轮询）：用户点悬浮卡时宿主对**当前旁聊页**执行本脚本，全程不
+     * 离开旁聊页——
      * step1：全页深搜原装卡（快路径 querySelector + 含 shadow DOM
-     * 的 walkAll 慢路径，与采集器找卡同口径），找到就对**卡元素
-     * 本体**依次 dispatch pointerdown→mousedown→pointerup→mouseup→
-     * click（bubbles/cancelable，坐标取元素中心），再调 el.click()
-     * 兜底，报 step=1 ok=true detail=brief(卡元素)，step2/3 报
-     * skipped，再走 step4；找不到先不报错，继续 step2；
+     * 的 walkAll 慢路径，与采集器找卡同口径）；debug29 起改轮询：
+     * 宿主刚切宽布局时页面要重排、卡不会立刻出现，故最多约 3 秒、
+     * 每 300ms 重搜一次，出现就对**卡元素本体**依次 dispatch
+     * pointerdown→mousedown→pointerup→mouseup→click（bubbles/
+     * cancelable，坐标取元素中心），再调 el.click() 兜底，报
+     * step=1 ok=true detail=brief(卡元素)，step2/3 报 skipped，
+     * 再走 step4；全程无卡报 step=1 ok=false detail=card-timeout
+     * （宿主据此回滚面板模式），然后仍走下面的 step2/3 兜底；
      * step2：只测绘不点击——枚举顶部栏（rect.top&lt;64 且高≤72）与
      * 底部栏（rect.bottom&gt;innerHeight-70）的可点击元素
      * （A/BUTTON/[role=button]/[role=tab]），排除标题 pill（class
@@ -281,19 +285,117 @@ public final class CharmHarvestHelper {
         sb.append("    if (step === 1) { report(2, false, 'skipped'); report(3, false, 'skipped'); }\n");
         sb.append("    waitPanel(0);\n");
         sb.append("  }\n");
-        sb.append("  // 主流程：step1 页内已有真卡直接点；否则 step2 测绘顶/底栏，\n");
-        sb.append("  // step3 只点精确命名的审批/预定任务入口，无命中不点任何东西\n");
-        sb.append("  var direct = findCard();\n");
-        sb.append("  if (direct) { clickCard(direct, 1); return; }\n");
-        sb.append("  var pickedBars = surveyBars();\n");
-        sb.append("  var entry = findNamedEntry(pickedBars);\n");
-        sb.append("  if (!entry) {\n");
-        sb.append("    report(3, false, 'no-named-entry');\n");
-        sb.append("    return;\n");
+        sb.append("  // step2/3 兜底（debug24 原样保留）：测绘顶/底栏，只点精确命名的\n");
+        sb.append("  // 审批/预定任务入口，无命中不点任何东西\n");
+        sb.append("  function legacyFallback() {\n");
+        sb.append("    var pickedBars = surveyBars();\n");
+        sb.append("    var entry = findNamedEntry(pickedBars);\n");
+        sb.append("    if (!entry) {\n");
+        sb.append("      report(3, false, 'no-named-entry');\n");
+        sb.append("      return;\n");
+        sb.append("    }\n");
+        sb.append("    fireClickSequence(entry);\n");
+        sb.append("    report(3, true, briefRect(entry));\n");
+        sb.append("    waitPanel(0);\n");
         sb.append("  }\n");
-        sb.append("  fireClickSequence(entry);\n");
-        sb.append("  report(3, true, briefRect(entry));\n");
-        sb.append("  waitPanel(0);\n");
+        sb.append("  // 主流程 step1（debug29 改轮询）：宿主刚把页面切到宽布局时页面\n");
+        sb.append("  // 需要重排渲染，原装卡不会立刻出现——最多约 3 秒、每 300ms 深搜\n");
+        sb.append("  // 一次，出现即点卡本体走 step4；全程无卡报 step1 card-timeout\n");
+        sb.append("  // （宿主据此回滚面板模式），然后仍走 step2/3 兜底\n");
+        sb.append("  function seekCard(tries) {\n");
+        sb.append("    var el = findCard();\n");
+        sb.append("    if (el) { clickCard(el, 1); return; }\n");
+        sb.append("    if (tries >= 10) {\n");
+        sb.append("      report(1, false, 'card-timeout');\n");
+        sb.append("      legacyFallback();\n");
+        sb.append("      return;\n");
+        sb.append("    }\n");
+        sb.append("    setTimeout(function () { seekCard(tries + 1); }, 300);\n");
+        sb.append("  }\n");
+        sb.append("  seekCard(0);\n");
+        sb.append("})();\n");
+        return sb.toString();
+    }
+
+    /**
+     * 面板关闭脚本（debug29，Android 返回键在面板模式下用）：在当前页
+     * 里找状态屏面板（与探针 panelInfo 同口径：可见弹层含「预定任务」，
+     * 取面积最小者），先找它内部的关闭按钮（aria-label/文本含 关闭
+     * 或 Close）派发点击；找不到关闭按钮则对 document 与面板各派发
+     * 一次 Escape keydown。返回字符串 "1" 表示已尝试关闭（面板存在
+     * 且动作已派发）、"0" 表示页内没找到面板——宿主据此决定是等探针
+     * 报 closed 走常规退出，还是立即退出面板模式。只由返回键手势
+     * 触发，不常驻。
+     */
+    public static String buildPanelCloseScript() {
+        StringBuilder sb = new StringBuilder(3072);
+        sb.append("(function () {\n");
+        sb.append("  'use strict';\n");
+        sb.append("  function norm(s) { return (s || '').replace(/\\s+/g, ' ').trim(); }\n");
+        sb.append("  function cls(e) { return (e && typeof e.className === 'string') ? e.className : ''; }\n");
+        sb.append("  function visible(e) {\n");
+        sb.append("    if (!e || !e.getBoundingClientRect) return false;\n");
+        sb.append("    var r = e.getBoundingClientRect();\n");
+        sb.append("    return !!r && r.width > 0 && r.height > 0;\n");
+        sb.append("  }\n");
+        sb.append("  function isOverlayPos(e) {\n");
+        sb.append("    var c = ' ' + cls(e) + ' ';\n");
+        sb.append("    if (c.indexOf(' fixed ') >= 0 || c.indexOf(' absolute ') >= 0) return true;\n");
+        sb.append("    try {\n");
+        sb.append("      if (window.getComputedStyle) {\n");
+        sb.append("        var p = window.getComputedStyle(e).position;\n");
+        sb.append("        return p === 'fixed' || p === 'absolute';\n");
+        sb.append("      }\n");
+        sb.append("    } catch (err) {}\n");
+        sb.append("    return false;\n");
+        sb.append("  }\n");
+        sb.append("  var cands;\n");
+        sb.append("  try {\n");
+        sb.append("    cands = document.querySelectorAll('[role=\"dialog\"], [data-state=\"open\"], [class*=\"fixed\"], [class*=\"absolute\"]');\n");
+        sb.append("  } catch (e) { return '0'; }\n");
+        sb.append("  var panel = null;\n");
+        sb.append("  var bestArea = Infinity;\n");
+        sb.append("  for (var i = 0; i < cands.length; i++) {\n");
+        sb.append("    var e = cands[i];\n");
+        sb.append("    if (!visible(e)) continue;\n");
+        sb.append("    var r = e.getBoundingClientRect();\n");
+        sb.append("    if (!r || r.width < 120 || r.height < 120) continue;\n");
+        sb.append("    var txt = norm(e.textContent);\n");
+        sb.append("    if (txt.indexOf('预定任务') < 0) continue;\n");
+        sb.append("    var isDlg = false;\n");
+        sb.append("    try { isDlg = e.getAttribute('role') === 'dialog'; } catch (err) {}\n");
+        sb.append("    if (!isDlg) {\n");
+        sb.append("      if (txt.indexOf('审批') < 0) continue;\n");
+        sb.append("      if (!isOverlayPos(e)) continue;\n");
+        sb.append("    }\n");
+        sb.append("    var area = r.width * r.height;\n");
+        sb.append("    if (area < bestArea) { bestArea = area; panel = e; }\n");
+        sb.append("  }\n");
+        sb.append("  if (!panel) return '0';\n");
+        sb.append("  // 1) 面板内的关闭按钮（aria-label/文本含 关闭/Close）\n");
+        sb.append("  try {\n");
+        sb.append("    var btns = panel.querySelectorAll('button, [role=\"button\"], a');\n");
+        sb.append("    for (var j = 0; j < btns.length; j++) {\n");
+        sb.append("      var b = btns[j];\n");
+        sb.append("      if (!visible(b)) continue;\n");
+        sb.append("      var lbl = '';\n");
+        sb.append("      try { lbl = norm(b.getAttribute('aria-label') || ''); } catch (err) {}\n");
+        sb.append("      var hay = lbl + ' ' + norm(b.textContent);\n");
+        sb.append("      if (/关闭|close/i.test(hay)) { b.click(); return '1'; }\n");
+        sb.append("    }\n");
+        sb.append("  } catch (e) {}\n");
+        sb.append("  // 2) 兜底：Escape 键（多数弹层组件认这个关闭手势）\n");
+        sb.append("  try {\n");
+        sb.append("    var Ctor = window.KeyboardEvent;\n");
+        sb.append("    if (Ctor) {\n");
+        sb.append("      var opts = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27,\n");
+        sb.append("        bubbles: true, cancelable: true, view: window };\n");
+        sb.append("      document.dispatchEvent(new Ctor('keydown', opts));\n");
+        sb.append("      panel.dispatchEvent(new Ctor('keydown', opts));\n");
+        sb.append("      return '1';\n");
+        sb.append("    }\n");
+        sb.append("  } catch (e) {}\n");
+        sb.append("  return '0';\n");
         sb.append("})();\n");
         return sb.toString();
     }

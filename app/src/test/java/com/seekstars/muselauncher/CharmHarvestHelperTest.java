@@ -135,8 +135,13 @@ public class CharmHarvestHelperTest {
         assertTrue(s.contains("function walkAll(root, out)"));
         assertTrue(s.contains("n.shadowRoot && n.shadowRoot.children"));
         assertTrue(s.contains("cls(all[i]).indexOf('status-avatar') >= 0"));
-        // 找不到先不报错（没有 step1 的失败回传），继续 step2 测绘
-        assertTrue(!s.contains("report(1, false"));
+        // debug29：step1 改轮询——最多约 3 秒、每 300ms 重搜一次；
+        // 全程无卡才报 step1 card-timeout（宿主据此回滚面板模式）
+        assertTrue(s.contains("function seekCard(tries)"));
+        assertTrue(s.contains("setTimeout(function () { seekCard(tries + 1); }, 300)"));
+        assertTrue(s.contains("if (tries >= 10)"));
+        assertTrue(s.contains("report(1, false, 'card-timeout')"));
+        assertTrue(s.contains("seekCard(0)"));
         // 对卡本体依次派发真实点击序列（bubbles/cancelable、坐标取中心），再 el.click() 兜底
         assertTrue(s.contains("['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']"));
         assertTrue(s.contains("el.dispatchEvent(ev)"));
@@ -144,7 +149,8 @@ public class CharmHarvestHelperTest {
         assertTrue(s.contains("r.left + r.width / 2"));
         assertTrue(s.contains("el.click()"));
         assertTrue(s.contains("report(step, true, brief(el))"));
-        assertTrue(s.contains("clickCard(direct, 1)"));
+        // debug29：主流程改由 seekCard 轮询命中后 clickCard(el, 1)
+        assertTrue(s.contains("if (el) { clickCard(el, 1); return; }"));
         // step1 点中后 step2/3 报 skipped，再由 step4 等面板
         assertTrue(s.contains("report(2, false, 'skipped')"));
         assertTrue(s.contains("report(3, false, 'skipped')"));
@@ -213,6 +219,24 @@ public class CharmHarvestHelperTest {
         assertTrue(s.contains("[role=\"dialog\"],[data-state=\"open\"]"));
         assertTrue(s.contains("report(4, true, 'panel')"));
         assertTrue(s.contains("report(4, false, 'panel-timeout')"));
+    }
+
+    @Test
+    public void panelCloseScript_findsPanelThenCloseButtonOrEscape() {
+        String s = CharmHarvestHelper.buildPanelCloseScript();
+        // 与探针同口径找面板：可见弹层含「预定任务」（+「审批」/dialog）
+        assertTrue(s.contains("txt.indexOf('预定任务')"));
+        assertTrue(s.contains("txt.indexOf('审批')"));
+        assertTrue(s.contains("e.getAttribute('role') === 'dialog'"));
+        assertTrue(s.contains("area < bestArea"));
+        // 先点面板内关闭按钮（aria/文本含 关闭/Close），兜底 Escape
+        assertTrue(s.contains("/关闭|close/i"));
+        assertTrue(s.contains("b.click()"));
+        assertTrue(s.contains("key: 'Escape'"));
+        assertTrue(s.contains("document.dispatchEvent"));
+        // 找到并派发 → 返回 '1'；没找到面板 → '0'（宿主据此立即退出）
+        assertTrue(s.contains("return '1'"));
+        assertTrue(s.contains("return '0'"));
     }
 
     @Test

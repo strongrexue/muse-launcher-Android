@@ -1,24 +1,32 @@
 package com.seekstars.muselauncher;
 
 /**
- * 旁聊宽布局（debug25）的纯计算部分，便于 JVM 单元测试。
+ * 旁聊宽布局（debug25 起、debug29 改按需「面板模式」）的纯计算部分，
+ * 便于 JVM 单元测试。
  *
  * 背景：Muse「状态屏」（动态/审批/预定任务/身份/邮箱）网页端唯一入口
  * 是聊天列顶部正中的头像（status-avatar 组件），官方文档明示窄窗口与
  * 某些旁聊视图里头像会被隐藏，没有第二个入口。桌面端旁聊能点，是因
- * 为宽度够时头像按桌面规则渲染——harvest 抓到的头像祖先链带 Tailwind
- * `md:` 类，md 断点 = 768 CSS px。故宿主侧真改布局：旁聊页把 WebView
- * 本体按 {@link #TARGET_CSS_WIDTH} 的 CSS 宽度布局、再用 View 缩放贴
- * 回屏幕，页面看到的布局视口真实变大（debug12–15 的 JS 伪装改不了
+ * 为宽度够时头像按桌面规则渲染。故宿主侧真改布局：把 WebView 本体
+ * 按 {@link #TARGET_CSS_WIDTH} 的 CSS 宽度布局、再用 View 缩放贴回
+ * 屏幕，页面看到的布局视口真实变大（debug12–15 的 JS 伪装改不了
  * CSS 媒体查询看的真实布局视口，全灭）。应用/恢复的 View 操作在
  * MainActivity.updateWideLayout，本类只管判定与数值。
+ *
+ * debug29 方向变更（用户拍板）：旁聊常驻宽布局被否决——整个界面缩到
+ * 约 1/3 没法日常用。改为按需触发的「面板模式」：旁聊平时是正常手机
+ * 布局 + 原生悬浮卡显示状态；只有用户点悬浮卡时才临时切宽布局、点出
+ * 原装卡打开状态屏，面板关掉后自动恢复。面板模式的状态进/出判定与
+ * 「取景放大」（面板打开后把面板区域放大贴满屏幕）的换算也放在本类。
  */
 public final class WideLayoutHelper {
 
     /**
      * 目标布局 CSS 宽度：debug25/26 用 768（Tailwind md 断点）真机实测
      * 只翻了桌面外壳、头像卡仍不渲染——它的断点比 768 更高；debug27
-     * 直接拉到 1280 的桌面窗口档，一次到位验证头像卡出不出来。
+     * 拉到 1280 的桌面窗口档，真机实证头像卡渲染出来了且确实能点
+     * （断点在 (768, 1280] 之间）；debug28 曾试 1024 探下限（未验证），
+     * debug29 面板模式先用回已实证的 1280 保稳。
      */
     public static final int TARGET_CSS_WIDTH = 1280;
 
@@ -65,12 +73,88 @@ public final class WideLayoutHelper {
     }
 
     /**
-     * 宽布局应用态判据（debug25 起，MainActivity.updateWideLayout 的状态
-     * 唯一来源）：WebView 的 View 缩放被设为 1/factor（用户机约 0.54），
-     * 明显小于 1 即已应用；恢复态恒为 1.0f。
+     * 宽布局应用态判据（debug25 起）：WebView 的 View 缩放被设为
+     * 1/factor（用户机约 0.321，目标 1280 口径），明显小于 1 即已应用；
+     * 恢复态恒为 1.0f。debug29 起 updateWideLayout 的应用态改以布局
+     * 宽度为准（{@link #isWideLayoutApplied}）——取景放大时 View 缩放
+     * 会被改到约 1.0，本判据只剩悬浮卡闸门等处的辅助用途。
      */
     public static boolean isWideApplied(float scaleX) {
         return scaleX < 0.999f;
+    }
+
+    /**
+     * 宽布局应用态的布局宽度判据（debug29）：应用分支把 WebView 的
+     * LayoutParams.width 设成明确的放大像素值（正数），恢复分支与新建
+     * WebView 都是 MATCH_PARENT（-1）。取景放大只改 View 的 scale 与
+     * translation、不动 LayoutParams，故面板模式全程（含取景态）本
+     * 判据稳定为真，updateWideLayout 钩子重入时不会误把取景冲掉。
+     */
+    public static boolean isWideLayoutApplied(int layoutWidthPx) {
+        return layoutWidthPx > 0;
+    }
+
+    // ---------- debug29 面板模式：状态进/出判定 ----------
+
+    /**
+     * 进入面板模式的判定（悬浮卡点击时）：当前页是真实旁聊且尚未在
+     * 面板模式才进入；已在面板模式（卡本应被闸门隐藏，理论上点不到）
+     * 或非真实旁聊页都不重复进入。
+     */
+    public static boolean shouldEnterPanelMode(String url, boolean inPanelMode) {
+        return !inPanelMode && isRealThreadUrl(url);
+    }
+
+    /**
+     * 面板模式的 URL 退出判定：面板模式是在某个旁聊页里进入的，页面
+     * URL 的 threadId 一旦变样（跳到别的旁聊、回主页、/thread/new 等
+     * threadId 为 null 的页面）即退出。状态屏是页内浮层、打开/关闭不
+     * 改 URL（路径仍是原旁聊，query 不影响 threadId 解析），故同
+     * threadId 的 URL 变化不退出。
+     */
+    public static boolean shouldExitOnUrlChange(String panelThreadId, String newUrl) {
+        if (panelThreadId == null || panelThreadId.isEmpty()) return false;
+        String tid = MuseUrlHelper.threadId(newUrl);
+        return tid == null || !tid.equals(panelThreadId);
+    }
+
+    // ---------- debug29 取景放大：面板区域 → 贴满屏幕的变换换算 ----------
+
+    /** 取景缩放上限：面板很窄时也不过放，避免面板内容糊成一片 */
+    public static final double FRAME_SCALE_MAX = 1.6;
+
+    /**
+     * 取景后的 WebView 总缩放（替换宽布局的 1/factor）：
+     * scale2 = 屏幕CSS宽 / 面板CSS宽——变换链为「页面 CSS px
+     * ──×density──▶ View px ──×scale──▶ 屏幕 px」，面板要在屏幕上
+     * 恰好占满屏幕宽（baseW = 屏幕CSS宽 × density），需
+     * 面板宽 × density × scale2 = 屏幕CSS宽 × density，即
+     * scale2 = 屏幕CSS宽 / 面板宽（面板宽约 400 CSS px、屏幕约
+     * 411 CSS px 时 ≈ 1.0，即接近 1:1 原大显示）。
+     * 钳制在 [1/factor, {@link #FRAME_SCALE_MAX}]：面板比布局还宽
+     * 时不缩得比宽布局本身更小；面板很窄时不过放。入参非法
+     * （面板宽/屏幕宽 ≤ 0）退回宽布局缩放 1/factor 本身。
+     */
+    public static double frameScale(double rectWidthCss, double screenCssWidth,
+                                    double factor) {
+        double lo = factor > 0 ? 1.0 / factor : 1.0;
+        if (rectWidthCss <= 0 || screenCssWidth <= 0) return lo;
+        double s = screenCssWidth / rectWidthCss;
+        if (s < lo) return lo;
+        if (s > FRAME_SCALE_MAX) return FRAME_SCALE_MAX;
+        return s;
+    }
+
+    /**
+     * 取景平移量（屏幕 px）：View 以 pivot (0,0) 缩放 scale 后，页面
+     * CSS 坐标 edge 处的屏幕坐标 = edge × density × scale +
+     * translation；要让面板左缘（或上缘）对齐屏幕左缘（或顶端），
+     * 令其为 0，得 translation = -(edge × density × scale)。横轴传
+     * rect.left、纵轴传 rect.top，公式相同。
+     */
+    public static float frameTranslation(double edgeCss, double scale, float density) {
+        if (density <= 0f) return 0f;
+        return (float) (-(edgeCss * density) * scale);
     }
 
     /**

@@ -258,6 +258,23 @@ public class MainActivity extends AppCompatActivity {
     private CharmHarvestStore charmStore;
     private ThreadStatusCardView threadStatusCardView;
     private final ThreadActivityCache threadActivityCache = new ThreadActivityCache();
+    /**
+     * debug29 面板模式（宽布局按需触发）：点悬浮卡才临时切宽布局开
+     * 状态屏、面板关掉自动恢复。panelModeWebView 非空即处于面板模式
+     * （只针对进入时的那个 WebView/旁聊）；panelFactor 是进入时算的
+     * 布局放大倍数（取景放大的钳制下限要用）；panelSeenOpen 记录本
+     * 次面板模式里探针是否报过面板打开（没报过开就报关不算退出信
+     * 号，防刚进入时探针的 closed 把模式误退）；panelFramed 表示取
+     * 景变换已应用（只应用一次，防 rect 抖动反复缩放）；panelModeSession
+     * 每次进/出递增，作废挂起的返回键兜底延时任务。
+     */
+    private WebView panelModeWebView;
+    private long panelModeAccountId = -1;
+    private String panelModeThreadId;
+    private double panelFactor = 1.0;
+    private boolean panelSeenOpen;
+    private boolean panelFramed;
+    private int panelModeSession;
     /** blob 字节回传组装器 + 每（账号|状态|blobRef 组）最近一次请求时刻（debug20 冷却键含 ref，60 秒防重复触发） */
     private final CharmBlobAssembler charmBlobAssembler = new CharmBlobAssembler();
     private final Map<String, Long> charmBlobRequestedAt = new HashMap<>();
@@ -2261,14 +2278,14 @@ public class MainActivity extends AppCompatActivity {
                 if (BuildConfig.DIAG) maybeInjectEnvSpoofFallback(view);
                 // 全伪装探针回退通道：同上，注入的是组合脚本（EnvSpoof 三项 + userAgentData）
                 if (BuildConfig.DIAG) maybeInjectFullSpoofFallback(view);
-                // debug25 旁聊宽布局：新加载开始即按目标 URL 校正（应用/恢复）
+                // 旁聊宽布局：新加载开始即校正（debug29 起 want 只认面板模式，含 URL 退出判定）
                 updateWideLayout(view, a.id, url);
             }
 
             @Override
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
                 super.doUpdateVisitedHistory(view, url, isReload);
-                // debug25 旁聊宽布局：SPA 内跳转（pushState）在此校正
+                // 旁聊宽布局：SPA 内跳转（pushState）在此校正（面板模式的 URL 退出也走这里）
                 updateWideLayout(view, a.id, url);
                 if (a.id == store.getCurrentId()) {
                     updateBackToMuseButton();
@@ -2279,7 +2296,7 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 webLoaded.put((int) a.id, true);
-                // debug25 旁聊宽布局：加载完成兜底校正（重载/前进后退）
+                // 旁聊宽布局：加载完成兜底校正（重载/前进后退）
                 updateWideLayout(view, a.id, url);
                 Long st = loadStartAt.get((int) a.id);
                 if (st != null) {
@@ -4300,54 +4317,188 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 悬浮卡点击（debug23）：debug22 的「借用主会话真卡」（点卡后
-     * loadUrl 回主会话再接力点卡）已被用户否决——电脑端旁聊里原装
-     * 卡本来就能点，卡在旁聊页内只是手机布局下没直接渲染。故点卡
-     * 只对**当前旁聊页**执行
-     * CharmHarvestHelper.buildInPageCardTapScript()：先深搜页内真
-     * 卡，找不到就打开左侧抽屉再找，找到后对卡本体派发点击序列，
-     * 走它自己的 handler 在页内弹出审批面板，全程不离开旁聊页。
+     * 悬浮卡点击（debug29 改面板模式）：debug22 的「借用主会话真卡」
+     * 已被用户否决；debug25–28 的「旁聊常驻宽布局」也被用户否决
+     * （整个界面缩到约 1/3 没法日常用）。定版形态：旁聊平时正常
+     * 手机布局、悬浮卡只显示状态；点卡才进入**面板模式**——临时把
+     * 当前旁聊页切到宽布局（原装卡随之渲染），再对当前页执行
+     * CharmHarvestHelper.buildInPageCardTapScript()（step1 轮询等
+     * 卡出现后点卡本体）打开状态屏；面板关掉（探针报 closed）/
+     * 离开旁聊/切号/脚本失败时退出面板模式、恢复正常布局。全程不
+     * 离开旁聊页。
      */
     private void onThreadStatusCardTap() {
         WebView wv = currentWebView;
         if (wv == null) return;
         if (BuildConfig.DIAG) DiagLog.log("CharmCard", "card tap");
+        String url = wv.getUrl();
+        long acct = store != null ? store.getCurrentId() : -1;
+        if (WideLayoutHelper.shouldEnterPanelMode(url, panelModeWebView == wv)) {
+            enterPanelMode(wv, acct, url);
+        }
         wv.evaluateJavascript(CharmHarvestHelper.buildInPageCardTapScript(), null);
     }
 
+    /** 宽布局基准宽（px）：webContainer 实测宽，无效时用屏幕宽——updateWideLayout 与面板模式共用 */
+    private int wideBaseWidthPx() {
+        int baseW = webContainer != null ? webContainer.getWidth() : 0;
+        if (baseW <= 0) baseW = getResources().getDisplayMetrics().widthPixels;
+        return baseW;
+    }
+
     /**
-     * debug25 旁聊宽布局：真实旁聊页（/thread/<真实 id>，判定复用
-     * WideLayoutHelper → MuseUrlHelper.threadId，与悬浮卡同口径）把
-     * WebView 本体按 768 CSS 宽放大布局、再以 View 缩放贴回屏幕——
-     * 页面看到的布局视口真实变大，md: 断点的头像组件按桌面规则渲染，
-     * 状态屏恢复它唯一的入口（点真卡 / 点悬浮卡经 tap 脚本 step1 转发）。
-     * 离开旁聊页完整恢复（MATCH_PARENT + scale 1）。
+     * 进入面板模式（主线程）：记住目标 WebView/账号/旁聊与本次的布局
+     * 放大倍数，然后经 updateWideLayout 把宽布局应用上去（其 want
+     * 判定只认 panelModeWebView）。悬浮卡随即被宽布局闸门收掉，页
+     * 面重排后 tap 脚本 step1 轮询点出原装卡。
+     */
+    private void enterPanelMode(WebView wv, long accountId, String url) {
+        panelModeWebView = wv;
+        panelModeAccountId = accountId;
+        panelModeThreadId = MuseUrlHelper.threadId(url);
+        float density = getResources().getDisplayMetrics().density;
+        panelFactor = WideLayoutHelper.computeFactor(wideBaseWidthPx(), density);
+        panelSeenOpen = false;
+        panelFramed = false;
+        panelModeSession++;
+        if (BuildConfig.DIAG) {
+            DiagLog.log("CharmCard", "panelmode on acct=" + accountId + " reason=card-tap");
+        }
+        updateWideLayout(wv, accountId, url);
+    }
+
+    /**
+     * 退出面板模式（主线程）：清状态后经 updateWideLayout 恢复正常
+     * 布局（缩放/平移/文字缩放/LayoutParams 一并复位）。reason 进
+     * DIAG 日志：panel-closed / url-left / account-switch /
+     * tap-failed / back-key。非当前面板模式的 WebView 调用直接忽略。
+     */
+    private void exitPanelMode(WebView wv, String reason) {
+        if (wv == null || panelModeWebView != wv) return;
+        long acct = panelModeAccountId;
+        clearPanelModeState();
+        if (BuildConfig.DIAG) {
+            DiagLog.log("CharmCard", "panelmode off acct=" + acct + " reason=" + reason);
+        }
+        updateWideLayout(wv, acct, wv.getUrl());
+    }
+
+    /** 清面板模式全部状态（不出日志、不动布局；updateWideLayout 的 URL 退出路径用） */
+    private void clearPanelModeState() {
+        panelModeWebView = null;
+        panelModeAccountId = -1;
+        panelModeThreadId = null;
+        panelFactor = 1.0;
+        panelSeenOpen = false;
+        panelFramed = false;
+        panelModeSession++;
+    }
+
+    /**
+     * 取景放大（debug29）：探针报面板打开且带回面板 rect 后，把面板
+     * 区域放大贴满屏幕——布局宽保持 1280 不变，只换 WebView 的总
+     * 缩放与平移（换算在 WideLayoutHelper.frameScale/
+     * frameTranslation：scale2 = 屏幕CSS宽/面板CSS宽、钳
+     * [1/factor, 1.6]；平移让 rect 左/上缘对齐屏幕左/上缘）。网页
+     * 版状态屏在桌面布局里只是右侧边栏、直接看太小，取景后接近
+     * 官方 App 的全屏手机比例。只应用一次（panelFramed），防探针
+     * 后续回传的 rect 抖动反复缩放；退出面板模式时由
+     * updateWideLayout 恢复分支一并复位。
+     */
+    private void applyPanelFraming(WebView wv, CharmHarvestStore.ParsedActivity ev) {
+        panelSeenOpen = true;
+        if (panelFramed) return;
+        if (ev.panelRectW <= 0 || ev.panelRectH <= 0) return;
+        float density = getResources().getDisplayMetrics().density;
+        double screenCss = WideLayoutHelper.cssWidthNow(wideBaseWidthPx(), density);
+        double scale2 = WideLayoutHelper.frameScale(ev.panelRectW, screenCss, panelFactor);
+        float tx = WideLayoutHelper.frameTranslation(ev.panelRectL, scale2, density);
+        float ty = WideLayoutHelper.frameTranslation(ev.panelRectT, scale2, density);
+        wv.setScaleX((float) scale2);
+        wv.setScaleY((float) scale2);
+        wv.setTranslationX(tx);
+        wv.setTranslationY(ty);
+        panelFramed = true;
+        if (BuildConfig.DIAG) {
+            DiagLog.log("CharmCard", "panel frame scale="
+                    + (Math.round(scale2 * 1000.0) / 1000.0)
+                    + " tx=" + Math.round(tx) + " ty=" + Math.round(ty)
+                    + " rect=" + ev.panelRectL + "," + ev.panelRectT
+                    + " " + ev.panelRectW + "x" + ev.panelRectH);
+        }
+    }
+
+    /**
+     * 面板模式下的 Android 返回键（debug29）：先请页面自己关面板
+     * （buildPanelCloseScript 点关闭按钮/派发 Escape）——探针报
+     * closed 后走 panel-closed 常规退出，时序最顺；页面回 "0"（没
+     * 找到面板可关）则立即退出面板模式；另挂 1.2 秒兜底：仍在同一
+     * 次面板模式里就直接退出，防页面关不掉时返回键像失灵。
+     */
+    private void onPanelModeBackPressed() {
+        final WebView wv = panelModeWebView;
+        if (wv == null) return;
+        final int session = panelModeSession;
+        if (BuildConfig.DIAG) {
+            DiagLog.log("CharmCard", "panel back acct=" + panelModeAccountId);
+        }
+        wv.evaluateJavascript(CharmHarvestHelper.buildPanelCloseScript(), value -> {
+            if (!"\"1\"".equals(value)) exitPanelMode(wv, "back-key");
+        });
+        mainHandler.postDelayed(() -> {
+            if (panelModeSession == session) exitPanelMode(wv, "back-key");
+        }, 1200);
+    }
+
+    /**
+     * 旁聊宽布局（debug25 引入，debug29 改面板模式按需触发）：把
+     * WebView 本体按目标 CSS 宽（WideLayoutHelper.TARGET_CSS_WIDTH，
+     * 现 1280——768 真机只翻外壳、1280 实证头像卡渲染且能点）放大
+     * 布局、再以 View 缩放贴回屏幕，页面看到的布局视口真实变大，
+     * 头像组件按桌面规则渲染，状态屏恢复它唯一的入口。
+     *
+     * debug29 起 want 只认**面板模式**（panelModeWebView == wv）：
+     * 旁聊页加载/SPA 导航不再自动应用宽布局，平时是正常手机布局；
+     * 点悬浮卡进入面板模式才应用，退出即完整恢复（MATCH_PARENT +
+     * scale 1 + translation 0 + 文字缩放 100）。本方法开头先判面板
+     * 模式的 URL 退出：该页离开进入时的旁聊（threadId 变样）先清
+     * 面板模式并打 panelmode off 日志，再按 want=false 走恢复。
      *
      * 挂钩：各账号 WebViewClient 的 onPageStarted / doUpdateVisitedHistory
-     * （SPA 跳转）/ onPageFinished 兜底 + switchTo 切号校正。应用状态以
-     * WebView 自身 scaleX 为准（判据 WideLayoutHelper.isWideApplied），
-     * 不另存集合——WebView 重建/驱逐后新 View 天然是未应用态，状态不
-     * 会串号。本方法幂等，want 与现状一致时直接返回。纯计算在
-     * WideLayoutHelper。
+     * （SPA 跳转）/ onPageFinished 兜底 + switchTo 切号校正。应用状态
+     * 以 LayoutParams.width 为准（WideLayoutHelper.isWideLayoutApplied：
+     * 应用=明确像素宽、恢复/新建=MATCH_PARENT）——debug29 的取景放大
+     * 会把 View scale 改到约 1.0，旧 scaleX 判据会误判未应用、钩子
+     * 重入时把取景冲掉；布局宽度不被取景触碰，判据稳定。本方法幂
+     * 等，want 与现状一致时直接返回。纯计算在 WideLayoutHelper。
      *
-     * debug26 两点：①应用时同步 setTextZoom(125) 把撑宽后变小的字放大、
-     * 恢复时设回 100（用户实测 debug25 字体太小、不好操作；布局 CSS 宽
-     * 不能降，真卡就卡在 768 断点上）；②状态实际切换且是当前页时立即
-     * refreshThreadStatusCard()——开宽布局的瞬间把正压在真卡上的悬浮卡
-     * 收掉（refresh 内有宽布局闸门），不等下一次活动回传。
+     * debug26 两点保留：①应用时同步 setTextZoom 150 把撑宽后变小
+     * 的字放大、恢复时设回 100；②状态实际切换且是当前页时立即
+     * refreshThreadStatusCard()——开宽布局的瞬间把悬浮卡收掉
+     * （refresh 内有闸门），不等下一次活动回传。
      */
     private void updateWideLayout(WebView wv, long accountId, String url) {
         if (wv == null) return;
-        boolean want = WideLayoutHelper.isRealThreadUrl(url);
-        boolean applied = WideLayoutHelper.isWideApplied(wv.getScaleX());
+        // debug29：面板模式的 URL 退出——该页已离开进入时的旁聊，先清
+        // 面板模式（并记日志），下面自然按 want=false 恢复布局
+        if (panelModeWebView == wv
+                && WideLayoutHelper.shouldExitOnUrlChange(panelModeThreadId, url)) {
+            long pmAcct = panelModeAccountId;
+            clearPanelModeState();
+            if (BuildConfig.DIAG) {
+                DiagLog.log("CharmCard", "panelmode off acct=" + pmAcct + " reason=url-left");
+            }
+        }
+        boolean want = panelModeWebView == wv;
+        ViewGroup.LayoutParams lpNow = wv.getLayoutParams();
+        boolean applied = WideLayoutHelper.isWideLayoutApplied(
+                lpNow != null ? lpNow.width : ViewGroup.LayoutParams.MATCH_PARENT);
         if (want == applied) return;
         if (want) {
-            int baseW = webContainer != null ? webContainer.getWidth() : 0;
+            int baseW = wideBaseWidthPx();
             int baseH = webContainer != null ? webContainer.getHeight() : 0;
-            if (baseW <= 0 || baseH <= 0) {
-                android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-                baseW = dm.widthPixels;
-                baseH = dm.heightPixels;
+            if (baseH <= 0) {
+                baseH = getResources().getDisplayMetrics().heightPixels;
             }
             float density = getResources().getDisplayMetrics().density;
             double factor = WideLayoutHelper.computeFactor(baseW, density);
@@ -4364,6 +4515,8 @@ public class MainActivity extends AppCompatActivity {
             float scale = WideLayoutHelper.viewScale(factor);
             wv.setScaleX(scale);
             wv.setScaleY(scale);
+            wv.setTranslationX(0f);
+            wv.setTranslationY(0f);
             // debug26：布局撑宽后字变小，文字放大补回可读/可点尺寸（恢复分支设回 100）
             wv.getSettings().setTextZoom(WideLayoutHelper.textZoomFor(true));
             if (BuildConfig.DIAG) {
@@ -4384,6 +4537,9 @@ public class MainActivity extends AppCompatActivity {
             wv.setScaleY(1f);
             wv.setPivotX(0f);
             wv.setPivotY(0f);
+            // debug29：取景放大的平移一并复位（无取景时本就是 0，无副作用）
+            wv.setTranslationX(0f);
+            wv.setTranslationY(0f);
             // debug26：文字缩放同步恢复
             wv.getSettings().setTextZoom(WideLayoutHelper.textZoomFor(false));
             if (BuildConfig.DIAG) {
@@ -4414,11 +4570,14 @@ public class MainActivity extends AppCompatActivity {
         if (card == null || charmStore == null || store == null) return;
         // debug26 闸门：宽布局生效时真卡已在页内顶部正中渲染，悬浮卡恰好
         // 同位压在它上面会吃掉点击（debug25 真机：卡出来了、点它没反应，
-        // 用户明确要求去掉）——强制隐藏，判定只看当前 WebView 的宽布局
-        // 状态，不依赖探针 nativeCard（它在 debug25 真机上没生效）。宽
-        // 布局关闭/离开旁聊后本闸门自然放行，下方原有显示逻辑恢复。
-        if (WideLayoutHelper.shouldHideCard(currentWebView != null
-                && WideLayoutHelper.isWideApplied(currentWebView.getScaleX()))) {
+        // 用户明确要求去掉）——强制隐藏，不依赖探针 nativeCard（它在
+        // debug25 真机上没生效）。debug29：宽布局只存在于面板模式内，
+        // 闸门以面板模式标志为主判据（取景放大后 View scale 约 1.0，
+        // 旧 scaleX 判据会漏判、让卡盖回面板上），scaleX 判据留作兜底。
+        // 退出面板模式后本闸门自然放行，下方原有显示逻辑恢复。
+        boolean panelActive = panelModeWebView != null && panelModeWebView == currentWebView;
+        if (WideLayoutHelper.shouldHideCard(panelActive || (currentWebView != null
+                && WideLayoutHelper.isWideApplied(currentWebView.getScaleX())))) {
             card.hideCard();
             logCharmCardDiag("hide", "wide-layout", "none", "");
             return;
@@ -4693,6 +4852,19 @@ public class MainActivity extends AppCompatActivity {
                 DiagLog.log("CharmCard", "tap step" + ev.step
                         + " ok=" + ev.ok + " detail=" + ev.detail);
             }
+            // debug29：面板模式里点卡脚本失败（轮询没等到卡 card-timeout /
+            // 点了卡没等到面板 panel-timeout / 兜底入口也没命中
+            // no-named-entry）→ 回主线程回滚面板模式，别把页面卡在宽布局
+            boolean tapFailed = !ev.ok
+                    && ((ev.step == 1 && "card-timeout".equals(ev.detail))
+                    || (ev.step == 4 && "panel-timeout".equals(ev.detail))
+                    || (ev.step == 3 && "no-named-entry".equals(ev.detail)));
+            if (!tapFailed) return;
+            mainHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (accountId != panelModeAccountId) return;
+                if (panelModeWebView != null) exitPanelMode(panelModeWebView, "tap-failed");
+            });
         }
 
         @JavascriptInterface
@@ -4714,6 +4886,29 @@ public class MainActivity extends AppCompatActivity {
                     DiagLog.log("CharmCard", "activity acct=" + accountId
                             + " working=" + ev.working + " task=" + ev.taskText
                             + " native=" + ev.nativeCard + " iw=" + ev.innerWidth);
+                }
+                // debug29 面板开/关：状态翻转打一行 panel open/closed 日志
+                // （prev 为空时只认 open 为翻转，免得每个旁聊首发都报 closed）
+                boolean panelFlipped = prev == null
+                        ? ev.panelOpen : prev.panelOpen != ev.panelOpen;
+                if (BuildConfig.DIAG && evTid != null && panelFlipped) {
+                    DiagLog.log("CharmCard", "panel " + (ev.panelOpen ? "open" : "closed")
+                            + " acct=" + accountId
+                            + " rect=" + ev.panelRectL + "," + ev.panelRectT
+                            + " " + ev.panelRectW + "x" + ev.panelRectH);
+                }
+                // debug29 面板模式联动（仅当前账号的当前页）：面板打开 →
+                // 取景放大；面板关闭 → 退出面板模式恢复布局。关闭只在
+                // 本次模式里见过打开（panelSeenOpen）时才算数，防刚进入
+                // 时探针的例行 closed 把模式误退（点卡脚本还在轮询找卡）
+                if (accountId == panelModeAccountId && panelModeWebView != null
+                        && panelModeWebView == currentWebView
+                        && accountId == store.getCurrentId()) {
+                    if (ev.panelOpen) {
+                        applyPanelFraming(panelModeWebView, ev);
+                    } else if (panelSeenOpen) {
+                        exitPanelMode(panelModeWebView, "panel-closed");
+                    }
                 }
                 if (accountId == store.getCurrentId()) refreshThreadStatusCard();
             });
@@ -5723,6 +5918,10 @@ public class MainActivity extends AppCompatActivity {
     public void onBackPressed() {
         if (customFullscreenView != null) {
             exitCustomFullscreenVideo();
+        } else if (panelModeWebView != null && panelModeWebView == currentWebView) {
+            // debug29：面板模式下返回键优先关面板（页面自关→探针报
+            // closed 退出；关不掉有兜底延时退出），不走 WebView 后退
+            onPanelModeBackPressed();
         } else if (drawerLayout == null) {
             finish();
         } else if (drawerPeek) {
@@ -5793,7 +5992,13 @@ public class MainActivity extends AppCompatActivity {
         target.setVisibility(View.VISIBLE);
         target.onResume();
         currentWebView = target;
-        // debug25 旁聊宽布局：切号后按目标页当前 URL 校正（状态以 View scale 为准，不串号）
+        // debug29 面板模式：切到别的账号先退出旧页的面板模式（恢复其
+        // 布局与取景变换），不把宽布局带过号；切回原账号时它已是常态
+        if (panelModeWebView != null && panelModeWebView != target) {
+            exitPanelMode(panelModeWebView, "account-switch");
+        }
+        // debug25 旁聊宽布局：切号后按目标页当前 URL 校正（debug29 起
+        // want 只认面板模式，此处仅作状态兜底校正）
         updateWideLayout(target, a.id, target.getUrl());
         for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
             if (en.getValue() != target) {

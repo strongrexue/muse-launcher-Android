@@ -73,6 +73,30 @@ public class ThreadActivityProbeTest {
     }
 
     @Test
+    public void script_detectsStatusPanelWithRect() {
+        String s = ThreadActivityProbe.buildStartScript();
+        // debug29：面板判据——弹层文本同含「预定任务」+「审批」，或
+        // role=dialog 含「预定任务」；弹层定位 fixed/absolute（class
+        // token 或 computed）；命中取面积最小者并带出 rect
+        assertTrue(s.contains("function panelInfo()"));
+        assertTrue(s.contains("txt.indexOf('预定任务')"));
+        assertTrue(s.contains("txt.indexOf('审批')"));
+        assertTrue(s.contains("e.getAttribute('role') === 'dialog'"));
+        assertTrue(s.contains("function isOverlayPos(e)"));
+        assertTrue(s.contains("' fixed '"));
+        assertTrue(s.contains("getComputedStyle"));
+        assertTrue(s.contains("area < bestArea"));
+        assertTrue(s.contains("Math.round(best.left)"));
+        // panelOpen 进签名（翻转才发）与回传体；rect 四字段齐全
+        assertTrue(s.contains("(po ? '1' : '0')"));
+        assertTrue(s.contains("panelOpen: po"));
+        assertTrue(s.contains("panelRectL: panel ? panel.l : 0"));
+        assertTrue(s.contains("panelRectT: panel ? panel.t : 0"));
+        assertTrue(s.contains("panelRectW: panel ? panel.w : 0"));
+        assertTrue(s.contains("panelRectH: panel ? panel.h : 0"));
+    }
+
+    @Test
     public void script_isReadOnly() {
         String s = ThreadActivityProbe.buildStartScript();
         assertTrue(!s.contains("innerHTML"));
