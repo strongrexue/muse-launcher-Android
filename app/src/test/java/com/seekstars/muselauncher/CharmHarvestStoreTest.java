@@ -122,6 +122,17 @@ public class CharmHarvestStoreTest {
         assertEquals("✈️构建产品", act.taskText);
         assertFalse(act.nativeCard);
         assertEquals("https://muse.ai/thread/abc", act.url);
+        // 旧脚本不带 iw → innerWidth 缺省 0
+        assertEquals(0, act.innerWidth);
+
+        // debug25：带 iw 时解析进 innerWidth（验宽布局用）
+        CharmHarvestStore.ParsedActivity wide = CharmHarvestStore.parseActivityJson(
+                "{\"__museCharm\":true,\"kind\":\"activity\",\"working\":false,"
+                        + "\"taskText\":\"\",\"nativeCard\":true,\"iw\":768,"
+                        + "\"url\":\"https://muse.ai/thread/abc\"}");
+        assertNotNull(wide);
+        assertEquals(768, wide.innerWidth);
+        assertTrue(wide.nativeCard);
 
         // working 缺失/非布尔 → 拒绝（避免把坏消息当空闲）
         assertNull(CharmHarvestStore.parseActivityJson(

@@ -2261,11 +2261,15 @@ public class MainActivity extends AppCompatActivity {
                 if (BuildConfig.DIAG) maybeInjectEnvSpoofFallback(view);
                 // 全伪装探针回退通道：同上，注入的是组合脚本（EnvSpoof 三项 + userAgentData）
                 if (BuildConfig.DIAG) maybeInjectFullSpoofFallback(view);
+                // debug25 旁聊宽布局：新加载开始即按目标 URL 校正（应用/恢复）
+                updateWideLayout(view, a.id, url);
             }
 
             @Override
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
                 super.doUpdateVisitedHistory(view, url, isReload);
+                // debug25 旁聊宽布局：SPA 内跳转（pushState）在此校正
+                updateWideLayout(view, a.id, url);
                 if (a.id == store.getCurrentId()) {
                     updateBackToMuseButton();
                     refreshThreadStatusCard();
@@ -2275,6 +2279,8 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 webLoaded.put((int) a.id, true);
+                // debug25 旁聊宽布局：加载完成兜底校正（重载/前进后退）
+                updateWideLayout(view, a.id, url);
                 Long st = loadStartAt.get((int) a.id);
                 if (st != null) {
                     Log.i("MusePerf", "load end id=" + a.id + " cost="
@@ -4310,6 +4316,71 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
+     * debug25 旁聊宽布局：真实旁聊页（/thread/<真实 id>，判定复用
+     * WideLayoutHelper → MuseUrlHelper.threadId，与悬浮卡同口径）把
+     * WebView 本体按 768 CSS 宽放大布局、再以 View 缩放贴回屏幕——
+     * 页面看到的布局视口真实变大，md: 断点的头像组件按桌面规则渲染，
+     * 状态屏恢复它唯一的入口（点真卡 / 点悬浮卡经 tap 脚本 step1 转发）。
+     * 离开旁聊页完整恢复（MATCH_PARENT + scale 1）。
+     *
+     * 挂钩：各账号 WebViewClient 的 onPageStarted / doUpdateVisitedHistory
+     * （SPA 跳转）/ onPageFinished 兜底 + switchTo 切号校正。应用状态以
+     * WebView 自身 scaleX 为准（<0.999 视为已应用），不另存集合——WebView
+     * 重建/驱逐后新 View 天然是未应用态，状态不会串号。本方法幂等，
+     * want 与现状一致时直接返回。纯计算在 WideLayoutHelper。
+     */
+    private void updateWideLayout(WebView wv, long accountId, String url) {
+        if (wv == null) return;
+        boolean want = WideLayoutHelper.isRealThreadUrl(url);
+        boolean applied = wv.getScaleX() < 0.999f;
+        if (want == applied) return;
+        if (want) {
+            int baseW = webContainer != null ? webContainer.getWidth() : 0;
+            int baseH = webContainer != null ? webContainer.getHeight() : 0;
+            if (baseW <= 0 || baseH <= 0) {
+                android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+                baseW = dm.widthPixels;
+                baseH = dm.heightPixels;
+            }
+            float density = getResources().getDisplayMetrics().density;
+            double factor = WideLayoutHelper.computeFactor(baseW, density);
+            if (factor <= 1.0) return; // 本已够宽（如平板），无需处理
+            ViewGroup.LayoutParams lp = wv.getLayoutParams();
+            FrameLayout.LayoutParams flp = lp instanceof FrameLayout.LayoutParams
+                    ? (FrameLayout.LayoutParams) lp
+                    : new FrameLayout.LayoutParams(baseW, baseH);
+            flp.width = WideLayoutHelper.scaledSize(baseW, factor);
+            flp.height = WideLayoutHelper.scaledSize(baseH, factor);
+            wv.setLayoutParams(flp);
+            wv.setPivotX(0f);
+            wv.setPivotY(0f);
+            float scale = WideLayoutHelper.viewScale(factor);
+            wv.setScaleX(scale);
+            wv.setScaleY(scale);
+            if (BuildConfig.DIAG) {
+                DiagLog.log("CharmCard", "wide on acct=" + accountId
+                        + " factor=" + (Math.round(factor * 1000.0) / 1000.0)
+                        + " base=" + baseW + "x" + baseH
+                        + " layout=" + flp.width + "x" + flp.height);
+            }
+        } else {
+            ViewGroup.LayoutParams lp = wv.getLayoutParams();
+            if (lp != null) {
+                lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                wv.setLayoutParams(lp);
+            }
+            wv.setScaleX(1f);
+            wv.setScaleY(1f);
+            wv.setPivotX(0f);
+            wv.setPivotY(0f);
+            if (BuildConfig.DIAG) {
+                DiagLog.log("CharmCard", "wide off acct=" + accountId);
+            }
+        }
+    }
+
+    /**
      * 悬浮状态卡显隐/内容总判定（幂等，媒体去重在 View 内）：
      * 当前页是真实旁聊（/thread/<id>，排除 new）+ 该页活动报告已到且与
      * 当前 thread 对得上且页面没有原生卡 + 该账号有采集数据（助手名 +
@@ -4610,10 +4681,11 @@ public class MainActivity extends AppCompatActivity {
                 if (BuildConfig.DIAG && evTid != null && (prev == null
                         || prev.working != ev.working
                         || !prev.taskText.equals(ev.taskText)
-                        || prev.nativeCard != ev.nativeCard)) {
+                        || prev.nativeCard != ev.nativeCard
+                        || prev.innerWidth != ev.innerWidth)) {
                     DiagLog.log("CharmCard", "activity acct=" + accountId
                             + " working=" + ev.working + " task=" + ev.taskText
-                            + " native=" + ev.nativeCard);
+                            + " native=" + ev.nativeCard + " iw=" + ev.innerWidth);
                 }
                 if (accountId == store.getCurrentId()) refreshThreadStatusCard();
             });
@@ -5693,6 +5765,8 @@ public class MainActivity extends AppCompatActivity {
         target.setVisibility(View.VISIBLE);
         target.onResume();
         currentWebView = target;
+        // debug25 旁聊宽布局：切号后按目标页当前 URL 校正（状态以 View scale 为准，不串号）
+        updateWideLayout(target, a.id, target.getUrl());
         for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
             if (en.getValue() != target) {
                 en.getValue().setVisibility(

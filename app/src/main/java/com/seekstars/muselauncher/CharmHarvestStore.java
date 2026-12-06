@@ -178,12 +178,20 @@ public final class CharmHarvestStore {
         public final String taskText;
         public final boolean nativeCard;
         public final String url;
+        /** 页面 window.innerWidth（debug25：验宽布局是否真生效；旧脚本不带此字段时为 0） */
+        public final int innerWidth;
 
         ParsedActivity(boolean working, String taskText, boolean nativeCard, String url) {
+            this(working, taskText, nativeCard, url, 0);
+        }
+
+        ParsedActivity(boolean working, String taskText, boolean nativeCard, String url,
+                       int innerWidth) {
             this.working = working;
             this.taskText = taskText == null ? "" : taskText;
             this.nativeCard = nativeCard;
             this.url = url == null ? "" : url;
+            this.innerWidth = innerWidth;
         }
     }
 
@@ -240,11 +248,13 @@ public final class CharmHarvestStore {
         if (obj == null) return null;
         Object working = obj.opt("working");
         if (!(working instanceof Boolean)) return null;
+        Object iw = obj.opt("iw");
         return new ParsedActivity(
                 (Boolean) working,
                 optStringStrict(obj, "taskText"),
                 Boolean.TRUE.equals(obj.opt("nativeCard")),
-                optStringStrict(obj, "url"));
+                optStringStrict(obj, "url"),
+                iw instanceof Number ? ((Number) iw).intValue() : 0);
     }
 
     static JSONObject parseCharmObject(String json, String kind) {

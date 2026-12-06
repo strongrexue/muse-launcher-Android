@@ -64,6 +64,15 @@ public class ThreadActivityProbeTest {
     }
 
     @Test
+    public void script_reportsInnerWidth() {
+        String s = ThreadActivityProbe.buildStartScript();
+        // debug25：iw 取 window.innerWidth、进签名（宽布局开关立即重发）、进回传体
+        assertTrue(s.contains("var iw = window.innerWidth || 0"));
+        assertTrue(s.contains("+ '|' + iw"));
+        assertTrue(s.contains("iw: iw"));
+    }
+
+    @Test
     public void script_isReadOnly() {
         String s = ThreadActivityProbe.buildStartScript();
         assertTrue(!s.contains("innerHTML"));

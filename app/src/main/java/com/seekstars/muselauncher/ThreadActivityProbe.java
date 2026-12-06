@@ -7,8 +7,10 @@ package com.seekstars.muselauncher;
  * 活动信号——「当前任务胶囊」：class 含 bg-fill-blur-thick + rounded-full
  * 的 DIV（约 87×32，文本如「✈️构建产品」「更新后端逻辑」），位于聊天区
  * 顶部居中容器内，干活时出现、闲时消失（TopDigProbe debug16/17 实证）。
- * 本脚本每秒只读检查一次页面，把 {working, taskText, nativeCard} 经
- * MuseCharm 桥回传宿主，驱动原生悬浮卡的忙闲切换。
+ * 本脚本每秒只读检查一次页面，把 {working, taskText, nativeCard, iw} 经
+ * MuseCharm 桥回传宿主，驱动原生悬浮卡的忙闲切换。iw = 页面
+ * window.innerWidth（debug25 加报）：宿主给旁聊页上宽布局后，用它在
+ * DIAG 日志里确认布局宽度真的到了 ~768、真卡是否随之出现。
  *
  * 判定口径：
  * - 任务胶囊：class 含 bg-fill-blur-thick 且 rounded-full、文本非空，
@@ -20,8 +22,9 @@ package com.seekstars.muselauncher;
  * - nativeCard：页面里存在 class 含 status-avatar 的元素（平台哪天自己
  *   渲染了卡，原生悬浮卡靠这条让位）。
  *
- * 回传纪律：状态签名（working|taskText|nativeCard|threadId）变化才发，
- * 另加 15 秒心跳防丢；SPA 切到别的旁聊会因 threadId 入签名自动重发。
+ * 回传纪律：状态签名（working|taskText|nativeCard|threadId|iw）变化才发，
+ * 另加 15 秒心跳防丢；SPA 切到别的旁聊会因 threadId 入签名自动重发，
+ * 宽布局开/关引起 innerWidth 变化也会因 iw 入签名立即重发。
  * 非真实旁聊页（主页、/thread/new 等）永不回传。脚本全程只读，不改
  * 页面 DOM/样式，与 TaskProbeHelper 同性质。
  *
@@ -155,12 +158,13 @@ public final class ThreadActivityProbe {
         sb.append("    if (taskText) working = true;\n");
         sb.append("    else if (hasStopButton()) working = true;\n");
         sb.append("    var nc = nativeCardPresent();\n");
-        sb.append("    var sig = (working ? '1' : '0') + '|' + (taskText || '') + '|' + (nc ? '1' : '0') + '|' + id;\n");
+        sb.append("    var iw = window.innerWidth || 0;\n");
+        sb.append("    var sig = (working ? '1' : '0') + '|' + (taskText || '') + '|' + (nc ? '1' : '0') + '|' + id + '|' + iw;\n");
         sb.append("    var now = Date.now();\n");
         sb.append("    if (sig !== lastSig || now - lastSentAt >= HEARTBEAT_MS) {\n");
         sb.append("      lastSig = sig;\n");
         sb.append("      lastSentAt = now;\n");
-        sb.append("      emit({ working: working, taskText: taskText, nativeCard: nc });\n");
+        sb.append("      emit({ working: working, taskText: taskText, nativeCard: nc, iw: iw });\n");
         sb.append("    }\n");
         sb.append("  }\n");
         sb.append("\n");
