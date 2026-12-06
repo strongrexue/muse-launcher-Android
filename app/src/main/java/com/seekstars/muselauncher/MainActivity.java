@@ -95,6 +95,7 @@ import androidx.webkit.WebViewFeature;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -225,6 +226,15 @@ public class MainActivity extends AppCompatActivity {
     private final java.util.Map<String, Long> lastCompletionSoundAt = new java.util.HashMap<>();
     /** 探针口径的任务活跃账号（started 置位 / completed 清除），供后台页保活判定 */
     private final java.util.Set<Long> probeActiveAccounts = new java.util.HashSet<>();
+    /** 账号额度快照缓存（账号行周/永久双进度条的数据源，30 分钟一刷） */
+    private QuotaStore quotaStore;
+    /** 额度探针串行队列：同一时刻只允许一个账号的页面跑探针，避免多页同时弹设置框 */
+    private final ArrayDeque<Long> quotaQueue = new ArrayDeque<>();
+    private final Set<Long> quotaQueued = new HashSet<>();
+    private long quotaProbeAccountId = -1;
+    /** 本轮探针是否为读取临时 resume 了后台 WebView（读完需恢复 onPause + GONE） */
+    private boolean quotaProbeRestorePause;
+    private Runnable quotaTimeoutRunnable;
     /** 自定义背景层：位于 webContainer 最底层（背景图 + 主题色遮罩），在所有 WebView 之下 */
     private ImageView backgroundImageView;
     private View backgroundScrimView;
@@ -359,6 +369,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         store = new AccountsStore(this);
+        quotaStore = new QuotaStore(new SharedPreferencesStore(this, "quota_cache"));
         darkTheme = store.isDarkTheme();
         AppCompatDelegate.setDefaultNightMode(
                 darkTheme ? AppCompatDelegate.MODE_NIGHT_YES : AppCompatDelegate.MODE_NIGHT_NO);
@@ -1360,6 +1371,7 @@ public class MainActivity extends AppCompatActivity {
                 ShortcutsHelper.disable(MainActivity.this, id);
                 probeActiveAccounts.remove(id);
                 taskBoard.removeByAccount(id);
+                purgeQuota(id);
             }
             renderTaskBoard();
             long cur = store.getCurrentId();
@@ -2042,8 +2054,10 @@ public class MainActivity extends AppCompatActivity {
         s.setDatabaseEnabled(true);
         s.setAllowFileAccess(true);
         s.setAllowContentAccess(true);
-        s.setUseWideViewPort(true);
-        s.setLoadWithOverviewMode(true);
+        // 与浏览器口径对齐：宽视口/概览缩放会让布局视口宽度与初始缩放偏离设备宽度，
+        // muse.ai 弹层（头像资料面板等）内部滚动容器按布局视口算高会错位导致滑不动，故关闭。
+        s.setUseWideViewPort(false);
+        s.setLoadWithOverviewMode(false);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         // 支持 window.open / target="_blank"（空间与外链打开依赖）
         s.setSupportMultipleWindows(true);
@@ -2241,6 +2255,7 @@ public class MainActivity extends AppCompatActivity {
 
         wv.addJavascriptInterface(new MuseDownloadBridge(), "MuseDownload");
         wv.addJavascriptInterface(new MuseTaskBridge(a.id), "MuseTask");
+        wv.addJavascriptInterface(new MuseQuotaBridge(a.id), "MuseQuota");
         final WebView downloadWebView = wv;
         wv.setDownloadListener((url, userAgent, contentDisposition, mimeType, length) ->
                 handleWebDownload(downloadWebView, a.id, url, userAgent, contentDisposition, mimeType));
@@ -4287,6 +4302,7 @@ public class MainActivity extends AppCompatActivity {
         confirmDelId = -1;
         probeActiveAccounts.remove(id);
         taskBoard.removeByAccount(id);
+        purgeQuota(id);
         renderTaskBoard();
         renderAccounts();
         toast(getString(R.string.toast_deleted));
@@ -4373,6 +4389,7 @@ public class MainActivity extends AppCompatActivity {
         emptyState.setVisibility(store.all().isEmpty() ? View.VISIBLE : View.GONE);
         drawerEmpty.setVisibility(!q.isEmpty() && shown == 0 ? View.VISIBLE : View.GONE);
         updateBackToMuseButton();
+        maybeRefreshQuotas();
     }
 
     // ---------- 侧边栏待确认请求（检测轮询 / 徽标 / 浮层确认） ----------
@@ -4438,6 +4455,130 @@ public class MainActivity extends AppCompatActivity {
     /** 检测结果变化后刷新账号列表；用户正在重命名/删除确认/拖动排序时不打断（与登录态探测同一口径） */
     private void renderAccountsIfIdle() {
         if (editId == -1 && confirmDelId == -1 && !draggingAccount) renderAccounts();
+    }
+
+    // ---------- 账号额度（周 / 永久双进度条：页内探针读取 + 30 分钟缓存） ----------
+
+    /**
+     * 列表渲染后的顺带刷新：已登录、页面已加载、快照过期（或从未读到）的账号排队读取。
+     * 当前账号只在抽屉打开（用户正看着账号列表）时读，避免聊天中途页面弹设置框；
+     * 后台账号在自己的不可见 WebView 里读，用户无感。脚本在该账号 WebView 的
+     * muse.ai 页面内执行，天然走该账号的会话与代理（与任务探针同一套机制）。
+     */
+    private void maybeRefreshQuotas() {
+        if (quotaStore == null || store == null) return;
+        long now = System.currentTimeMillis();
+        boolean drawerOpen = drawerLayout != null && drawerContent != null
+                && drawerLayout.isDrawerOpen(drawerContent);
+        for (Account a : store.all()) {
+            if (!a.logged) continue;
+            QuotaStore.Entry e = quotaStore.get(a.id);
+            if (e != null && !QuotaStore.isStale(e.fetchedAtMs, now)) continue;
+            if (a.id == quotaProbeAccountId || quotaQueued.contains(a.id)) continue;
+            WebView wv = webViews.get(a.id);
+            if (wv == null || !Boolean.TRUE.equals(webLoaded.get((int) a.id))) continue;
+            if (a.id == store.getCurrentId() && !drawerOpen) continue;
+            quotaQueued.add(a.id);
+            quotaQueue.add(a.id);
+        }
+        pumpQuotaQueue();
+    }
+
+    /** 串行泵：取队首仍有效的账号跑一轮探针（账号须仍在、已登录、页面停在 muse.ai） */
+    private void pumpQuotaQueue() {
+        if (quotaProbeAccountId != -1) return;
+        while (!quotaQueue.isEmpty()) {
+            long id = quotaQueue.poll();
+            quotaQueued.remove(id);
+            Account a = store != null ? store.findById(id) : null;
+            WebView wv = webViews.get(id);
+            if (a == null || !a.logged || wv == null
+                    || !Boolean.TRUE.equals(webLoaded.get((int) id))) continue;
+            String url = null;
+            try {
+                url = wv.getUrl();
+            } catch (Exception ignored) {
+            }
+            if (url == null || !url.contains("muse.ai")) continue;
+            startQuotaProbe(id, wv);
+            return;
+        }
+    }
+
+    private void startQuotaProbe(final long accountId, WebView wv) {
+        quotaProbeAccountId = accountId;
+        boolean isCurrent = wv == currentWebView;
+        quotaProbeRestorePause = !isCurrent && !shouldKeepInactiveWebViewAlive(accountId);
+        if (!isCurrent) {
+            // 后台页可能处于 onPause / GONE：临时恢复为不可见可运行，读完在 finish 里还原
+            if (wv.getVisibility() != View.VISIBLE) wv.setVisibility(View.INVISIBLE);
+            wv.onResume();
+        }
+        quotaTimeoutRunnable = () -> finishQuotaProbe(accountId, null);
+        mainHandler.postDelayed(quotaTimeoutRunnable, 30_000);
+        try {
+            wv.evaluateJavascript(QuotaHelper.buildProbeScript(), null);
+        } catch (Exception ignored) {
+            finishQuotaProbe(accountId, null);
+        }
+    }
+
+    /** 探针收尾：读到才落缓存，失败静默保留旧值；恢复后台页状态并泵下一个 */
+    private void finishQuotaProbe(long accountId, QuotaHelper.Snapshot snapshot) {
+        if (accountId != quotaProbeAccountId) return;
+        quotaProbeAccountId = -1;
+        if (quotaTimeoutRunnable != null) {
+            mainHandler.removeCallbacks(quotaTimeoutRunnable);
+            quotaTimeoutRunnable = null;
+        }
+        boolean got = snapshot != null && snapshot.found;
+        if (got && quotaStore != null) {
+            quotaStore.put(accountId, snapshot, System.currentTimeMillis());
+        }
+        if (quotaProbeRestorePause) {
+            quotaProbeRestorePause = false;
+            WebView wv = webViews.get(accountId);
+            if (wv != null && wv != currentWebView) {
+                wv.onPause();
+                wv.setVisibility(View.GONE);
+            }
+        }
+        if (got) renderAccountsIfIdle();
+        pumpQuotaQueue();
+    }
+
+    /** 账号被删除（本地删 / 同步删）时清掉它的额度缓存与排队状态 */
+    private void purgeQuota(long accountId) {
+        if (quotaStore != null) quotaStore.remove(accountId);
+        quotaQueue.remove(accountId);
+        quotaQueued.remove(accountId);
+        if (quotaProbeAccountId == accountId) {
+            quotaProbeAccountId = -1;
+            quotaProbeRestorePause = false;
+            if (quotaTimeoutRunnable != null) {
+                mainHandler.removeCallbacks(quotaTimeoutRunnable);
+                quotaTimeoutRunnable = null;
+            }
+            pumpQuotaQueue();
+        }
+    }
+
+    private final class MuseQuotaBridge {
+        private final long accountId;
+
+        MuseQuotaBridge(long accountId) {
+            this.accountId = accountId;
+        }
+
+        @JavascriptInterface
+        public void onQuotaResult(String json) {
+            if (json == null || json.length() > 65_536) {
+                mainHandler.post(() -> finishQuotaProbe(accountId, null));
+                return;
+            }
+            QuotaHelper.Snapshot snapshot = QuotaHelper.parseBridgePayload(json);
+            mainHandler.post(() -> finishQuotaProbe(accountId, snapshot));
+        }
     }
 
     /** 抽屉行上的待确认 pill 徽标（点击打开浮层，不触发整行切号） */
@@ -5007,10 +5148,17 @@ public class MainActivity extends AppCompatActivity {
             return row;
         }
 
-        // 常规态
+        // 常规态：上半横向（头像 + 名称状态 + 操作按钮），底部整行宽的额度双细条
         row.setBackground(ContextCompat.getDrawable(tc, a.id == store.getCurrentId()
                 ? R.drawable.bg_row_active : R.drawable.bg_row));
-        row.addView(makeTile(tc, a, dp(40), 20f));
+        row.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        row.addView(head);
+        head.addView(makeTile(tc, a, dp(40), 20f));
 
         LinearLayout info = new LinearLayout(this);
         info.setOrientation(LinearLayout.VERTICAL);
@@ -5043,29 +5191,117 @@ public class MainActivity extends AppCompatActivity {
         sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
         info.addView(sub);
 
-        row.addView(info);
+        head.addView(info);
         List<PendingRequestDetector.PendingRequest> pending = pendingByAccount.get(a.id);
         if (pending != null && !pending.isEmpty()) {
-            row.addView(makePendingBadge(tc, a, pending.size()));
+            head.addView(makePendingBadge(tc, a, pending.size()));
         }
-        row.addView(makeIconBtn(tc, R.drawable.ic_settings, colorIcon, R.drawable.bg_rail_btn,
+        head.addView(makeIconBtn(tc, R.drawable.ic_settings, colorIcon, R.drawable.bg_rail_btn,
                 getString(R.string.cd_config), v -> openConfig(a.id)));
-        row.addView(makeIconBtn(tc, R.drawable.ic_pencil, colorIcon, R.drawable.bg_rail_btn,
+        head.addView(makeIconBtn(tc, R.drawable.ic_pencil, colorIcon, R.drawable.bg_rail_btn,
                 getString(R.string.cd_rename), v -> {
                     editId = a.id;
                     confirmDelId = -1;
                     renderAccounts();
                 }));
-        row.addView(makeIconBtn(tc, R.drawable.ic_trash, colorIcon, R.drawable.bg_rail_btn,
+        head.addView(makeIconBtn(tc, R.drawable.ic_trash, colorIcon, R.drawable.bg_rail_btn,
                 getString(R.string.cd_delete), v -> {
                     confirmDelId = a.id;
                     editId = -1;
                     renderAccounts();
                 }));
+        row.addView(makeQuotaBars(tc, a));
 
         attachAccountDrag(row, a);
         row.setOnClickListener(v -> switchTo(a.id, true));
         return row;
+    }
+
+    /** 账号行底部的额度双细条：上周额度、下永久额度；无数据时只画空轨道 + 「—」占位，不报错不闪烁 */
+    private View makeQuotaBars(Context tc, Account a) {
+        QuotaStore.Entry e = quotaStore != null ? quotaStore.get(a.id) : null;
+        QuotaHelper.Snapshot s = e != null ? e.snapshot : null;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(7);
+        box.setLayoutParams(blp);
+        box.addView(makeQuotaBar(tc, getString(R.string.quota_weekly_label),
+                s != null ? s.weeklyUsedPct : QuotaHelper.UNKNOWN,
+                R.string.quota_weekly_cd_fmt));
+        View second = makeQuotaBar(tc, getString(R.string.quota_extra_label),
+                s != null ? s.extraUsedPct : QuotaHelper.UNKNOWN,
+                R.string.quota_extra_cd_fmt);
+        LinearLayout.LayoutParams slp =
+                (LinearLayout.LayoutParams) second.getLayoutParams();
+        slp.topMargin = dp(3);
+        second.setLayoutParams(slp);
+        box.addView(second);
+        return box;
+    }
+
+    /** 单条额度条：小标签 + 4dp 细轨道（权重分段填充）+ 右侧百分比小字；≥80% 橙、≥95% 红 */
+    private View makeQuotaBar(Context tc, String label, double pct, int cdFmtRes) {
+        int colorMuted = ContextCompat.getColor(tc, R.color.text_muted);
+        int colorTrack = ContextCompat.getColor(tc, R.color.line);
+        boolean has = pct >= 0;
+        double clamped = has ? QuotaHelper.clampPct(pct) : 0;
+        int fillColor = ContextCompat.getColor(tc, !has ? R.color.line
+                : clamped >= 95 ? R.color.quota_danger
+                : clamped >= 80 ? R.color.quota_warn : R.color.blue);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        bar.setContentDescription(has
+                ? getString(cdFmtRes, (int) Math.round(clamped))
+                : getString(R.string.quota_unknown_cd));
+
+        TextView lab = new TextView(this);
+        lab.setText(label);
+        lab.setTextColor(colorMuted);
+        lab.setTextSize(10f);
+        lab.setLayoutParams(new LinearLayout.LayoutParams(dp(38),
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        bar.addView(lab);
+
+        LinearLayout track = new LinearLayout(this);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        GradientDrawable trackBg = new GradientDrawable();
+        trackBg.setColor(colorTrack);
+        trackBg.setCornerRadius(dp(2));
+        track.setBackground(trackBg);
+        track.setLayoutParams(new LinearLayout.LayoutParams(0, dp(4), 1f));
+        if (has && clamped > 0) {
+            View fill = new View(this);
+            GradientDrawable fillBg = new GradientDrawable();
+            fillBg.setColor(fillColor);
+            fillBg.setCornerRadius(dp(2));
+            fill.setBackground(fillBg);
+            fill.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.MATCH_PARENT, (float) clamped));
+            track.addView(fill);
+            View rest = new View(this);
+            rest.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.MATCH_PARENT, (float) (100 - clamped)));
+            track.addView(rest);
+        }
+        bar.addView(track);
+
+        TextView pctView = new TextView(this);
+        pctView.setText(has ? (int) Math.round(clamped) + "%" : "—");
+        pctView.setTextColor(has ? fillColor : colorMuted);
+        pctView.setTextSize(10f);
+        pctView.setGravity(Gravity.END);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(34),
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        plp.leftMargin = dp(6);
+        pctView.setLayoutParams(plp);
+        bar.addView(pctView);
+        return bar;
     }
 
     // ---------- 账号列表拖动排序（长按拖动，轻量实现，不引入 RecyclerView） ----------

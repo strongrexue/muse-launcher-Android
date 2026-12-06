@@ -8,6 +8,11 @@
     <string name="drawer_footnote">每个账号使用完全隔离的存储环境，登录后状态持久保留，账号之间互不串数据。</string>
     <string name="drawer_footnote_short">各账号独立隔离存储 · 互不串数据</string>
     <string name="status_logged">已登录 · 独立环境</string>
+    <string name="quota_weekly_label">周额度</string>
+    <string name="quota_extra_label">永久</string>
+    <string name="quota_weekly_cd_fmt">周额度已用 %1$d%%</string>
+    <string name="quota_extra_cd_fmt">永久额度已用 %1$d%%</string>
+    <string name="quota_unknown_cd">额度尚未加载</string>
     <string name="status_not_logged">未登录 · 无痕环境</string>
     <string name="empty_title">还没有 Muse 账号</string>
     <string name="empty_sub">每个账号都是一个完全隔离的无痕环境</string>

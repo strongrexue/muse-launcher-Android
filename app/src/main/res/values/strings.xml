@@ -9,6 +9,11 @@
     <string name="drawer_footnote_short">Isolated storage per account</string>
     <string name="status_logged">Signed in</string>
     <string name="status_not_logged">Not signed in</string>
+    <string name="quota_weekly_label">Weekly</string>
+    <string name="quota_extra_label">Extra</string>
+    <string name="quota_weekly_cd_fmt">Weekly quota, %1$d%% used</string>
+    <string name="quota_extra_cd_fmt">Permanent quota, %1$d%% used</string>
+    <string name="quota_unknown_cd">Quota not loaded yet</string>
     <string name="empty_title">No Muse accounts yet</string>
     <string name="empty_sub">Each account runs in a completely isolated private environment</string>
     <string name="empty_add">Add your first Muse account</string>
