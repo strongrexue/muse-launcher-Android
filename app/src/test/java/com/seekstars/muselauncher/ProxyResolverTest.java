@@ -119,6 +119,48 @@ public class ProxyResolverTest {
     }
 
     @Test
+    public void fallback_networkAware_cellularSkipsHome() {
+        // 纯蜂窝网络：家里代理是局域网地址会被黑洞，初始解析必须直落外面
+        Account a = acct("H", "O", ProxyResolver.MODE_AUTO);
+        ProxyResolver.Result r = ProxyResolver.fallback(a, false);
+        assertEquals("O", r.proxy);
+        assertEquals(ProxyResolver.SOURCE_OUTSIDE, r.source);
+    }
+
+    @Test
+    public void fallback_networkAware_wifiKeepsHome() {
+        // WiFi 等局域可达场景：与旧 fallback(a) 语义一致，乐观先用家里
+        Account a = acct("H", "O", ProxyResolver.MODE_AUTO);
+        ProxyResolver.Result r = ProxyResolver.fallback(a, true);
+        assertEquals("H", r.proxy);
+        assertEquals(ProxyResolver.SOURCE_HOME, r.source);
+        assertEquals(ProxyResolver.fallback(a).proxy, r.proxy);
+        assertEquals(ProxyResolver.fallback(a).source, r.source);
+    }
+
+    @Test
+    public void fallback_networkAware_singleSideUnchanged() {
+        // 只配一边时 homePlausible 不改变既有语义
+        Account onlyHome = acct("H", "", ProxyResolver.MODE_AUTO);
+        assertEquals("H", ProxyResolver.fallback(onlyHome, false).proxy);
+        assertEquals("H", ProxyResolver.fallback(onlyHome, true).proxy);
+
+        Account onlyOutside = acct("", "O", ProxyResolver.MODE_AUTO);
+        assertEquals("O", ProxyResolver.fallback(onlyOutside, false).proxy);
+        assertEquals("O", ProxyResolver.fallback(onlyOutside, true).proxy);
+
+        Account none = acct("", "", ProxyResolver.MODE_AUTO);
+        assertEquals("", ProxyResolver.fallback(none, false).proxy);
+        assertEquals(ProxyResolver.SOURCE_NONE, ProxyResolver.fallback(none, false).source);
+
+        // 固定模式与 homePlausible 无关
+        Account fixedHome = acct("H", "O", ProxyResolver.MODE_HOME);
+        assertEquals("H", ProxyResolver.fallback(fixedHome, false).proxy);
+        Account fixedOutside = acct("H", "O", ProxyResolver.MODE_OUTSIDE);
+        assertEquals("O", ProxyResolver.fallback(fixedOutside, true).proxy);
+    }
+
+    @Test
     public void normalizeMode_defaultsAuto() {
         assertEquals(ProxyResolver.MODE_AUTO, ProxyResolver.normalizeMode(null));
         assertEquals(ProxyResolver.MODE_AUTO, ProxyResolver.normalizeMode("bogus"));

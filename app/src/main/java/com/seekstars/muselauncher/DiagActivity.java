@@ -167,7 +167,7 @@ public class DiagActivity extends Activity {
      */
     private ProxyResolver.Result resolveEffective(Account account) {
         if (!ProxyResolver.needsProbe(account)) {
-            return ProxyResolver.fallback(account);
+            return ProxyHelper.networkAwareFallback(account);
         }
         boolean reachable = ProxyHelper.probeReachable(
                 account.proxyHome, ProxyResolver.PROBE_TIMEOUT_MS);

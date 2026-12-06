@@ -59,6 +59,14 @@ public class AccountConfigActivity extends AppCompatActivity {
     private String proxyModeSel = ProxyResolver.MODE_AUTO;
     /** 本次测活测的是哪个输入框：true=家里，false=外面 */
     private boolean testTargetHome = true;
+    /** 串行测活队列：待测目标（true=家里字段，false=外面字段），按入队顺序逐个跑 */
+    private final java.util.ArrayDeque<Boolean> testQueue = new java.util.ArrayDeque<>();
+    /** 本轮各目标的测活结果（true=家里 / false=外面 → 是否连通） */
+    private final java.util.HashMap<Boolean, Boolean> testOutcomes = new java.util.HashMap<>();
+    /** 本轮各目标的结果行，多目标时状态区逐行汇报 */
+    private final java.util.ArrayList<String> testLines = new java.util.ArrayList<>();
+    /** 本轮目标总数（=1 时状态文案与 pendingSave 语义与旧版单测完全一致） */
+    private int testTotal = 0;
     private EditText tagsInput;
     private TextView detectBtn;
     private TextView testBtn;
@@ -106,6 +114,7 @@ public class AccountConfigActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         store = new AccountsStore(this);
+        ProxyHelper.init(this);
         LocaleHelper.applyLanguage(store.getLanguage());
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_config);
@@ -279,9 +288,10 @@ public class AccountConfigActivity extends AppCompatActivity {
             testWebView = null;
         }
         handler.removeCallbacksAndMessages(null);
-        // 恢复当前账号的代理（测活时临时改过全局代理）
+        // 恢复当前账号的代理（测活时临时改过全局代理）；走网络感知回退，
+        // 纯蜂窝网络下别把生效代理恢复成会被黑洞的家里局域网地址
         Account cur = store.findById(store.getCurrentId());
-        ProxyHelper.apply(cur != null ? ProxyResolver.fallback(cur).proxy : "");
+        ProxyHelper.apply(cur != null ? ProxyHelper.networkAwareFallback(cur).proxy : "");
         super.onDestroy();
     }
 
@@ -617,24 +627,72 @@ public class AccountConfigActivity extends AppCompatActivity {
 
     // ---------- 代理测活 ----------
 
-    /** 测活按钮：家里填了测家里，只填了外面测外面 */
+    /**
+     * 测活按钮：按当前选中模式测——家里模式只测家里字段、外面模式只测外面字段、
+     * 自动模式把填了的都测（两个都填了先后串行测，状态行分别汇报结果）。
+     */
     private void testProxy() {
-        testProxy(!proxyHomeInput.getText().toString().trim().isEmpty());
+        if (testing) return;
+        String home = proxyHomeInput.getText().toString().trim();
+        String outside = proxyOutsideInput.getText().toString().trim();
+        List<Boolean> plan = new ArrayList<>();
+        switch (proxyModeSel) {
+            case ProxyResolver.MODE_HOME:
+                if (!home.isEmpty()) plan.add(Boolean.TRUE);
+                break;
+            case ProxyResolver.MODE_OUTSIDE:
+                if (!outside.isEmpty()) plan.add(Boolean.FALSE);
+                break;
+            default: // auto：填了的都测，只填一个就测那个
+                if (!home.isEmpty()) plan.add(Boolean.TRUE);
+                if (!outside.isEmpty()) plan.add(Boolean.FALSE);
+                break;
+        }
+        if (plan.isEmpty()) {
+            testStatus.setText(R.string.config_proxy_empty);
+            return;
+        }
+        startTestQueue(plan);
     }
 
+    /** 预置/调试入口：只测指定字段（单目标，状态与保存语义与旧版一致） */
     private void testProxy(boolean homeField) {
         if (testing) return;
-        testTargetHome = homeField;
         final String proxy = (homeField ? proxyHomeInput : proxyOutsideInput)
                 .getText().toString().trim();
         if (proxy.isEmpty()) {
             testStatus.setText(R.string.config_proxy_empty);
             return;
         }
+        List<Boolean> plan = new ArrayList<>();
+        plan.add(homeField);
+        startTestQueue(plan);
+    }
+
+    private void startTestQueue(List<Boolean> plan) {
+        testQueue.clear();
+        testQueue.addAll(plan);
+        testOutcomes.clear();
+        testLines.clear();
+        testTotal = plan.size();
         testing = true;
         testBtn.setEnabled(false);
         testBtn.setText(R.string.config_proxy_testing);
         testStatus.setText("");
+        runNextTest();
+    }
+
+    /** 跑队列里的下一个目标：临时应用被测代理，用 WebView 加载测试页判活 */
+    private void runNextTest() {
+        Boolean next = testQueue.poll();
+        if (next == null) return;
+        testTargetHome = next;
+        final String proxy = (testTargetHome ? proxyHomeInput : proxyOutsideInput)
+                .getText().toString().trim();
+        if (proxy.isEmpty()) { // 排队期间字段被清空：按失败记一行，走正常收尾路径
+            finishTest(false, getString(R.string.config_proxy_empty), 0);
+            return;
+        }
 
         // 临时应用被测代理
         ProxyHelper.apply(proxy);
@@ -727,26 +785,78 @@ public class AccountConfigActivity extends AppCompatActivity {
 
     private void finishTest(boolean ok, String err, long ms) {
         if (!testing) return;
-        testing = false;
         handler.removeCallbacks(timeoutRunnable);
         if (testWebView != null) {
             testWebView.destroy();
             testWebView = null;
         }
+        testOutcomes.put(testTargetHome, ok);
+        if (testTotal <= 1) {
+            // 单目标：状态文案与 pendingSave 语义与旧版完全一致
+            testing = false;
+            testBtn.setEnabled(true);
+            testBtn.setText(R.string.config_proxy_test);
+            if (ok) {
+                testStatus.setText(getString(R.string.config_proxy_ok) + "（" + ms + " ms）");
+                if (pendingSave) {
+                    pendingSave = false;
+                    persist();
+                    testStatus.setText(getString(R.string.config_proxy_saved)
+                            + " · " + getString(R.string.config_proxy_ok) + "（" + ms + " ms）");
+                }
+            } else if (err == null) {
+                testStatus.setText(R.string.config_proxy_timeout);
+            } else {
+                testStatus.setText(getString(R.string.config_proxy_fail) + err);
+            }
+            return;
+        }
+        // 多目标串行：先把已完成的结果行亮出来，还有排队目标就接着跑
+        testLines.add(testLine(testTargetHome, ok, err, ms));
+        if (!testQueue.isEmpty()) {
+            testStatus.setText(TextUtils.join("\n", testLines));
+            runNextTest();
+            return;
+        }
+        testing = false;
         testBtn.setEnabled(true);
         testBtn.setText(R.string.config_proxy_test);
-        if (ok) {
-            testStatus.setText(getString(R.string.config_proxy_ok) + "（" + ms + " ms）");
-            if (pendingSave) {
-                pendingSave = false;
+        String combined = TextUtils.join("\n", testLines);
+        if (pendingSave) {
+            pendingSave = false;
+            if (pendingSaveGateOk()) {
                 persist();
-                testStatus.setText(getString(R.string.config_proxy_saved)
-                        + " · " + getString(R.string.config_proxy_ok) + "（" + ms + " ms）");
+                combined = getString(R.string.config_proxy_saved) + "\n" + combined;
             }
-        } else if (err == null) {
-            testStatus.setText(R.string.config_proxy_timeout);
-        } else {
-            testStatus.setText(getString(R.string.config_proxy_fail) + err);
         }
+        testStatus.setText(combined);
+    }
+
+    /** 单个目标的结果行，如「家里代理：连接成功（123 ms）」 */
+    private String testLine(boolean homeField, boolean ok, String err, long ms) {
+        String label = getString(homeField
+                ? R.string.config_proxy_home : R.string.config_proxy_outside);
+        if (ok) return label + "：" + getString(R.string.config_proxy_ok) + "（" + ms + " ms）";
+        if (err == null) return label + "：" + getString(R.string.config_proxy_timeout);
+        return label + "：" + getString(R.string.config_proxy_fail) + err;
+    }
+
+    /**
+     * 多目标测活时 pendingSave 的保存门槛：以当前模式最终会用到的那个代理为准——
+     * 用输入框现值组一个临时账号走网络感知回退解析，命中的那个目标测通了才自动保存。
+     */
+    private boolean pendingSaveGateOk() {
+        Account tmp = new Account(account.id, account.name);
+        tmp.proxyHome = proxyHomeInput.getText().toString().trim();
+        tmp.proxyOutside = proxyOutsideInput.getText().toString().trim();
+        tmp.proxyMode = proxyModeSel;
+        ProxyResolver.Result r = ProxyHelper.networkAwareFallback(tmp);
+        if (ProxyResolver.SOURCE_HOME.equals(r.source)) {
+            return Boolean.TRUE.equals(testOutcomes.get(Boolean.TRUE));
+        }
+        if (ProxyResolver.SOURCE_OUTSIDE.equals(r.source)) {
+            return Boolean.TRUE.equals(testOutcomes.get(Boolean.FALSE));
+        }
+        return false;
     }
 }

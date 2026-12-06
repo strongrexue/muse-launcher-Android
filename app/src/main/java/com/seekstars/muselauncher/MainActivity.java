@@ -361,6 +361,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         store = new AccountsStore(this);
+        ProxyHelper.init(this);
         darkTheme = store.isDarkTheme();
         AppCompatDelegate.setDefaultNightMode(
                 darkTheme ? AppCompatDelegate.MODE_NIGHT_YES : AppCompatDelegate.MODE_NIGHT_NO);
@@ -936,7 +937,24 @@ public class MainActivity extends AppCompatActivity {
                     dialog.dismiss();
                     startActivity(new Intent(this, DiagActivity.class));
                 });
-                gsRoot.addView(gsBtnDiag);
+                LinearLayout.LayoutParams diagLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                diagLp.topMargin = dp(10);
+                gsBtnDiag.setLayoutParams(diagLp);
+                // 按钮必须进 ScrollView 内部的纵向容器末尾：加到 root 上会成为 ScrollView 的
+                // 兄弟节点、被挤出滚动区，真机上根本看不见（v1.5.13-debug1 实证）
+                ViewGroup diagParent = null;
+                for (int i = 0; i < gsRoot.getChildCount(); i++) {
+                    View child = gsRoot.getChildAt(i);
+                    if (child instanceof ScrollView) {
+                        View inner = ((ScrollView) child).getChildAt(0);
+                        if (inner instanceof ViewGroup) diagParent = (ViewGroup) inner;
+                        break;
+                    }
+                }
+                if (diagParent != null) diagParent.addView(gsBtnDiag);
+                else gsRoot.addView(gsBtnDiag); // 布局结构变了时兜底，别崩
             }
         }
 
@@ -3069,7 +3087,7 @@ public class MainActivity extends AppCompatActivity {
             Account acct = store != null ? store.findById(accountId) : null;
             if (acct != null) {
                 accountProxy = acct.effectiveProxy != null
-                        ? acct.effectiveProxy : ProxyResolver.fallback(acct).proxy;
+                        ? acct.effectiveProxy : ProxyHelper.networkAwareFallback(acct).proxy;
             }
         } catch (Exception ignored) {
         }
@@ -4211,15 +4229,15 @@ public class MainActivity extends AppCompatActivity {
         Account a = store.findById(id);
         if (a == null) return false;
         Account previous = store.findById(store.getCurrentId());
-        // 先按回退规则同步应用生效代理（不等待探测），随后异步探测定案
-        ProxyResolver.Result initial = ProxyResolver.fallback(a);
+        // 先按网络感知的回退规则同步应用生效代理（不等待探测），随后异步探测定案
+        ProxyResolver.Result initial = ProxyHelper.networkAwareFallback(a);
         a.effectiveProxy = initial.proxy;
         a.effectiveSource = initial.source;
         ProxyHelper.apply(initial.proxy);
         WebView target = getOrCreateWebView(a);
         if (target == null) {
             ProxyHelper.apply(previous != null
-                    ? ProxyResolver.fallback(previous).proxy : "");
+                    ? ProxyHelper.networkAwareFallback(previous).proxy : "");
             return false;
         }
         // 目标准备成功后才发布选中账号，避免失败时画面/代理/账号互相错位。

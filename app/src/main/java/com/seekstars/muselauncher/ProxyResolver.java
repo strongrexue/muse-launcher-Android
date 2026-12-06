@@ -182,6 +182,16 @@ public final class ProxyResolver {
         return resolve(a, true);
     }
 
+    /**
+     * 网络感知的同步回退解析：homePlausible 表示当前网络下家里代理「有可能」连通
+     * （WiFi/以太网/VPN 等局域可达场景）。纯蜂窝网络下家里代理是局域网地址、
+     * 在运营商网络会被黑洞（连不通也不快速失败），此时 homePlausible=false，
+     * Auto 模式直接落到外面代理，不让页面先挂在家里代理上等探测纠正。
+     */
+    public static Result fallback(Account a, boolean homePlausible) {
+        return resolve(a, homePlausible);
+    }
+
     /** 是否需要真正探测家里可达性才能定案（Auto 且家里/外面都配了才有分歧） */
     public static boolean needsProbe(Account a) {
         return normalizeMode(a.proxyMode).equals(MODE_AUTO)

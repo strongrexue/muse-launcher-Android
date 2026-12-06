@@ -1,5 +1,9 @@
 package com.seekstars.muselauncher;
 
+import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -70,6 +74,47 @@ public class ProxyHelper {
     }
 
     private ProxyHelper() {
+    }
+
+    /** 应用级 Context（供网络感知判断用）；由 MainActivity.onCreate 注入，未注入时按「家里可达」处理 */
+    private static volatile Context appContext;
+
+    public static void init(Context ctx) {
+        if (ctx != null) appContext = ctx.getApplicationContext();
+    }
+
+    /**
+     * 当前活动网络下家里代理是否「有可能」连通：
+     * 含 WiFi / 以太网 / VPN 任一传输 → true；只有蜂窝 → false（家里代理是局域网地址，
+     * 在运营商网络会被黑洞，连不通也不快速失败，不能先行应用）；
+     * 拿不到网络信息（无 Context / 无活动网络 / 无能力描述）→ true，不回退既有行为。
+     */
+    public static boolean homePlausible() {
+        Context ctx = appContext;
+        if (ctx == null) return true;
+        try {
+            ConnectivityManager cm =
+                    (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            Network network = cm.getActiveNetwork();
+            if (network == null) return true;
+            NetworkCapabilities cap = cm.getNetworkCapabilities(network);
+            if (cap == null) return true;
+            if (cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    || cap.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    || cap.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                return true;
+            }
+            if (cap.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return false;
+            return true;
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    /** 网络感知的同步回退解析：切号先行应用与各处恢复代理统一走这里 */
+    public static ProxyResolver.Result networkAwareFallback(Account account) {
+        return ProxyResolver.fallback(account, homePlausible());
     }
 
     public static boolean supported() {
@@ -163,7 +208,7 @@ public class ProxyHelper {
             apply("");
             return;
         }
-        ProxyResolver.Result first = ProxyResolver.fallback(account);
+        ProxyResolver.Result first = networkAwareFallback(account);
         account.effectiveProxy = first.proxy;
         account.effectiveSource = first.source;
         apply(first.proxy);
