@@ -15,8 +15,12 @@ package com.seekstars.muselauncher;
  */
 public final class WideLayoutHelper {
 
-    /** 目标布局 CSS 宽度：Tailwind md 断点，头像组件在此宽度起按桌面规则渲染 */
-    public static final int TARGET_CSS_WIDTH = 768;
+    /**
+     * 目标布局 CSS 宽度：debug25/26 用 768（Tailwind md 断点）真机实测
+     * 只翻了桌面外壳、头像卡仍不渲染——它的断点比 768 更高；debug27
+     * 直接拉到 1280 的桌面窗口档，一次到位验证头像卡出不出来。
+     */
+    public static final int TARGET_CSS_WIDTH = 1280;
 
     private WideLayoutHelper() {
     }
@@ -80,8 +84,8 @@ public final class WideLayoutHelper {
         return wideApplied;
     }
 
-    /** 宽布局时的文字缩放（%）：布局 CSS 宽撑到 768 后字偏小，放大补回可读/可点尺寸（debug26） */
-    public static final int TEXT_ZOOM_WIDE = 125;
+    /** 宽布局时的文字缩放（%）：debug27 布局撑到 1280、scale 约 0.32，文字放大提到 150 补偿（debug26 为 768/125） */
+    public static final int TEXT_ZOOM_WIDE = 150;
 
     /** 正常（非宽布局）文字缩放（%），恢复分支用 */
     public static final int TEXT_ZOOM_NORMAL = 100;

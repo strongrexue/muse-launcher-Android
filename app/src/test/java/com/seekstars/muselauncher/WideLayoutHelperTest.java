@@ -41,19 +41,19 @@ public class WideLayoutHelperTest {
     }
 
     @Test
-    public void computeFactor_phoneNeedsBoostTo768() {
+    public void computeFactor_phoneNeedsBoostTo1280() {
         double f = WideLayoutHelper.computeFactor(1080, 2.625f);
-        // 768 / (1080/2.625) ≈ 1.8667
-        assertEquals(1.8667, f, 0.001);
+        // 1280 / (1080/2.625) ≈ 3.1111
+        assertEquals(3.1111, f, 0.001);
         assertTrue(f > 1.0);
     }
 
     @Test
     public void computeFactor_alreadyWideOrInvalidStaysOne() {
-        // CSS 宽恰好 768（1536px @ density 2）→ 不处理
-        assertEquals(1.0, WideLayoutHelper.computeFactor(1536, 2.0f), 0.0);
-        // 更宽（平板 2048px @ 2 = 1024 CSS）→ 不处理、绝不缩小
-        assertEquals(1.0, WideLayoutHelper.computeFactor(2048, 2.0f), 0.0);
+        // CSS 宽恰好 1280（2560px @ density 2）→ 不处理
+        assertEquals(1.0, WideLayoutHelper.computeFactor(2560, 2.0f), 0.0);
+        // 更宽（平板 3200px @ 2 = 1600 CSS）→ 不处理、绝不缩小
+        assertEquals(1.0, WideLayoutHelper.computeFactor(3200, 2.0f), 0.0);
         // 入参非法 → 1.0（不处理）
         assertEquals(1.0, WideLayoutHelper.computeFactor(0, 2.0f), 0.0);
         assertEquals(1.0, WideLayoutHelper.computeFactor(1080, 0f), 0.0);
@@ -64,10 +64,10 @@ public class WideLayoutHelperTest {
     @Test
     public void scaledSize_multipliesAndRounds() {
         double f = WideLayoutHelper.computeFactor(1080, 2.625f);
-        assertEquals(2016, WideLayoutHelper.scaledSize(1080, f));
-        assertEquals(4480, WideLayoutHelper.scaledSize(2400, f));
-        // 放大后 CSS 宽回到目标 768：scaledW / density ≈ 768
-        assertEquals(768.0, WideLayoutHelper.scaledSize(1080, f) / 2.625, 1.0);
+        assertEquals(3360, WideLayoutHelper.scaledSize(1080, f));
+        assertEquals(7467, WideLayoutHelper.scaledSize(2400, f));
+        // 放大后 CSS 宽回到目标 1280：scaledW / density ≈ 1280
+        assertEquals(1280.0, WideLayoutHelper.scaledSize(1080, f) / 2.625, 1.0);
     }
 
     @Test
@@ -92,7 +92,7 @@ public class WideLayoutHelperTest {
 
     @Test
     public void isWideApplied_scaleClearlyBelowOne() {
-        // 用户机应用后 scaleX = 1/1.8667 ≈ 0.536
+        // 用户机应用后 scaleX = 1/3.1111 ≈ 0.321
         double f = WideLayoutHelper.computeFactor(1080, 2.625f);
         assertTrue(WideLayoutHelper.isWideApplied(WideLayoutHelper.viewScale(f)));
         assertTrue(WideLayoutHelper.isWideApplied(0.998f));
@@ -108,7 +108,7 @@ public class WideLayoutHelperTest {
         // 组合口径（refreshThreadStatusCard 闸门的实际入参形态）：
         // 宽布局态 → 卡必隐藏；正常态 → 不强制隐藏、走原有显示逻辑
         assertTrue(WideLayoutHelper.shouldHideCard(
-                WideLayoutHelper.isWideApplied(0.536f)));
+                WideLayoutHelper.isWideApplied(0.321f)));
         assertFalse(WideLayoutHelper.shouldHideCard(
                 WideLayoutHelper.isWideApplied(1.0f)));
     }
@@ -116,8 +116,8 @@ public class WideLayoutHelperTest {
     // ---------- debug26：文字缩放应用/恢复 ----------
 
     @Test
-    public void textZoom_wideBoostsTo125AndNormalRestores100() {
-        assertEquals(125, WideLayoutHelper.TEXT_ZOOM_WIDE);
+    public void textZoom_wideBoostsTo150AndNormalRestores100() {
+        assertEquals(150, WideLayoutHelper.TEXT_ZOOM_WIDE);
         assertEquals(100, WideLayoutHelper.TEXT_ZOOM_NORMAL);
         // updateWideLayout 应用分支 / 恢复分支的取值
         assertEquals(WideLayoutHelper.TEXT_ZOOM_WIDE, WideLayoutHelper.textZoomFor(true));
