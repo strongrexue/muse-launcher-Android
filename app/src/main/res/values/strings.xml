@@ -234,13 +234,21 @@
     <string name="gs_sync_status_ok">On · Last synced %1$s</string>
     <string name="gs_sync_status_error">Sync failed · %1$s</string>
     <string name="gs_sync_key_hint">Sync passphrase (also the NAS password)</string>
-    <string name="gs_sync_bases_hint">NAS addresses, comma separated</string>
+    <string name="gs_sync_user_hint">WebDAV username (blank = muse)</string>
+    <string name="gs_sync_bases_hint">NAS addresses, comma separated, e.g. http://192.168.1.10:39281</string>
+    <string name="gs_update_proxy_hint">Dedicated update proxy, e.g. 127.0.0.1:7890 (blank = direct)</string>
     <string name="gs_sync_now">Sync now</string>
     <string name="toast_sync_ok">Sync complete</string>
     <string name="toast_sync_failed">Sync failed: %1$s</string>
     <string name="err_sync_disabled">Account sync is off</string>
     <string name="err_sync_no_key">Set a sync passphrase first</string>
     <string name="err_sync_unreachable">Cannot reach the NAS (all addresses failed)</string>
+    <string name="err_sync_no_base">No NAS sync address configured yet</string>
+    <string name="err_sync_reason_timeout">connection timed out</string>
+    <string name="err_sync_reason_refused">connection refused</string>
+    <string name="err_sync_reason_dns">host not found</string>
+    <string name="err_sync_reason_cleartext">cleartext HTTP blocked by the system</string>
+    <string name="err_sync_reason_network">network error</string>
     <string name="err_sync_auth">NAS authentication failed (wrong sync passphrase)</string>
     <string name="err_sync_bad_file">Cannot decrypt the sync file (wrong passphrase or file corrupted)</string>
     <string name="err_sync_http">NAS returned HTTP %1$d</string>

@@ -278,6 +278,58 @@ public class AccountsStoreTest {
         assertTrue(s3.isDarkTheme());
     }
 
+    /** 同步地址不预置：全新存储读到的是空；已存的地址原样保留（老用户升级不断连） */
+    @Test
+    public void syncBases_defaultEmpty_storedValuePreserved() {
+        FakeKv kv = new FakeKv();
+        AccountsStore s1 = new AccountsStore(kv);
+        assertEquals("", s1.getSyncBases());
+        assertEquals("", AccountsStore.DEFAULT_SYNC_BASES);
+
+        String mine = "http://192.168.1.10:39281";
+        s1.setSyncBases(mine);
+        AccountsStore s2 = new AccountsStore(kv);
+        assertEquals(mine, s2.getSyncBases());
+    }
+
+    /** 同步用户名默认空白（连接时回退协议默认），填了就持久化保存 */
+    @Test
+    public void syncUser_defaultEmptyAndPersists() {
+        FakeKv kv = new FakeKv();
+        AccountsStore s1 = new AccountsStore(kv);
+        assertEquals("", s1.getSyncUser());
+
+        s1.setSyncUser("alice");
+        AccountsStore s2 = new AccountsStore(kv);
+        assertEquals("alice", s2.getSyncUser());
+    }
+
+    /** 更新专用代理默认空（直连），与账号代理解耦，独立持久化 */
+    @Test
+    public void updateProxy_defaultEmptyAndPersists() {
+        FakeKv kv = new FakeKv();
+        AccountsStore s1 = new AccountsStore(kv);
+        assertEquals("", s1.getUpdateProxy());
+
+        s1.setUpdateProxy("  socks5://127.0.0.1:1080 ");
+        AccountsStore s2 = new AccountsStore(kv);
+        assertEquals("socks5://127.0.0.1:1080", s2.getUpdateProxy());
+    }
+
+    /** 更新弹窗静音记录默认无，写入后跨实例可读 */
+    @Test
+    public void updatePopupMuted_defaultNoneAndPersists() {
+        FakeKv kv = new FakeKv();
+        AccountsStore s1 = new AccountsStore(kv);
+        assertEquals("", s1.getUpdatePopupMutedTag());
+        assertEquals(0L, s1.getUpdatePopupMutedUntil());
+
+        s1.setUpdatePopupMuted("v1.5.11-pmo1", 123456789L);
+        AccountsStore s2 = new AccountsStore(kv);
+        assertEquals("v1.5.11-pmo1", s2.getUpdatePopupMutedTag());
+        assertEquals(123456789L, s2.getUpdatePopupMutedUntil());
+    }
+
     /** 自定义下载目录默认空串，设置与重置跨实例持久化 */
     @Test
     public void downloadTreeUri_defaultEmptyAndPersists() {

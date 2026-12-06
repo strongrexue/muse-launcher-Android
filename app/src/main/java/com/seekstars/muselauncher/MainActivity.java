@@ -191,6 +191,8 @@ public class MainActivity extends AppCompatActivity {
     private Dialog globalSettingsDialog;
     /** 全局设置弹窗里的同步状态行（同步结束时回写，弹窗关掉后置空） */
     private TextView syncStatusView;
+    /** 全局设置弹窗里的「更新专用代理」输入框（弹窗存活期间持有，关闭时落盘后置空） */
+    private EditText updateProxyField;
     /** 全局代理检测：弹窗里的控件引用（弹窗重开时换新，关掉后回调写旧控件也无副作用） */
     private TextView proxyCheckSubView;
     private TextView proxyCheckBtnView;
@@ -505,7 +507,7 @@ public class MainActivity extends AppCompatActivity {
         refreshGlobalSettingsBadgeUi();
         refreshDownloadDirUi();
         refreshUpdateCardUi();
-        // 冷启动满 24 小时延迟 3.5 秒静默检查一次更新，避免与首屏网页加载争抢带宽
+        // 冷启动延迟 3.5 秒自动检查一次更新（距上次成功检查超 6 小时才真查），避免与首屏网页加载争抢带宽
         mainHandler.postDelayed(() -> {
             if (!isFinishing() && !isDestroyed() && store != null
                     && AppUpdateHelper.shouldAutoCheck(store.getLastUpdateCheckAt(), System.currentTimeMillis())) {
@@ -1091,13 +1093,16 @@ public class MainActivity extends AppCompatActivity {
         TextView gsSyncStatus = content.findViewById(R.id.gsSyncStatus);
         TextView gsBtnSync = content.findViewById(R.id.gsBtnSync);
         EditText gsSyncKey = content.findViewById(R.id.gsSyncKey);
+        EditText gsSyncUser = content.findViewById(R.id.gsSyncUser);
         EditText gsSyncBases = content.findViewById(R.id.gsSyncBases);
         TextView gsBtnSyncNow = content.findViewById(R.id.gsBtnSyncNow);
         syncStatusView = gsSyncStatus;
         if (gsSyncKey != null) gsSyncKey.setText(store.getSyncKey());
+        if (gsSyncUser != null) gsSyncUser.setText(store.getSyncUser());
         if (gsSyncBases != null) gsSyncBases.setText(store.getSyncBases());
         Runnable saveSyncFields = () -> {
             if (gsSyncKey != null) store.setSyncKey(gsSyncKey.getText().toString().trim());
+            if (gsSyncUser != null) store.setSyncUser(gsSyncUser.getText().toString());
             if (gsSyncBases != null) store.setSyncBases(gsSyncBases.getText().toString());
         };
         Runnable refreshSyncCard = () -> {
@@ -1135,6 +1140,10 @@ public class MainActivity extends AppCompatActivity {
         }
         dialog.setOnDismissListener(d -> {
             saveSyncFields.run();
+            if (updateProxyField != null) {
+                store.setUpdateProxy(updateProxyField.getText().toString());
+                updateProxyField = null;
+            }
             if (syncStatusView == gsSyncStatus) syncStatusView = null;
         });
 
@@ -1177,6 +1186,9 @@ public class MainActivity extends AppCompatActivity {
                     ? getString(R.string.drawer_update_available, availableUpdate.versionName)
                     : getString(R.string.drawer_update_current, BuildConfig.VERSION_NAME));
         }
+        EditText gsUpdateProxy = content.findViewById(R.id.gsUpdateProxy);
+        updateProxyField = gsUpdateProxy;
+        if (gsUpdateProxy != null) gsUpdateProxy.setText(store.getUpdateProxy());
         if (gsBtnCheckUpdate != null) {
             if (availableUpdate != null) {
                 gsBtnCheckUpdate.setText(R.string.drawer_update_go);
@@ -1184,6 +1196,8 @@ public class MainActivity extends AppCompatActivity {
                 gsBtnCheckUpdate.setTextColor(Color.WHITE);
             }
             gsBtnCheckUpdate.setOnClickListener(v -> {
+                // 先落盘更新代理再关弹窗：dismiss 的保存回调是异步派发的，抢在检查前写好
+                if (gsUpdateProxy != null) store.setUpdateProxy(gsUpdateProxy.getText().toString());
                 dialog.dismiss();
                 if (availableUpdate != null) showUpdateDialog(availableUpdate);
                 else checkForUpdates(true);
@@ -3870,21 +3884,16 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private String currentAccountProxy() {
-        if (store == null) return "";
-        Account cur = store.findById(store.getCurrentId());
-        if (cur == null) return "";
-        // 已解析过用解析结果（含 Auto 探测结论），否则按回退规则同步推导
-        return cur.effectiveProxy != null
-                ? cur.effectiveProxy.trim()
-                : ProxyResolver.fallback(cur).proxy.trim();
+    /** 更新流量（检查 + 下载 APK）专用的代理：只认全局设置里的「更新专用代理」，与账号代理解耦 */
+    private String updateProxy() {
+        return AppUpdateHelper.resolveUpdateProxy(store != null ? store.getUpdateProxy() : "");
     }
 
     private void checkForUpdates(boolean userInitiated) {
         if (checkingUpdate || isFinishing() || isDestroyed()) return;
         checkingUpdate = true;
         refreshUpdateCardUi();
-        final String proxy = currentAccountProxy();
+        final String proxy = updateProxy();
         downloadExecutor.execute(() -> {
             try {
                 AppUpdateHelper.ReleaseInfo info = AppUpdateHelper.fetchLatestRelease(proxy);
@@ -3897,7 +3906,13 @@ public class MainActivity extends AppCompatActivity {
                         availableUpdate = info;
                         refreshUpdateCardUi();
                         String skipped = store != null ? store.getSkippedUpdateTag() : "";
-                        if (userInitiated || !info.tagName.equalsIgnoreCase(skipped)) {
+                        // 自动弹窗：被「跳过此版本」的永不弹；被关掉过的同版本 24 小时内不重复弹
+                        boolean autoPrompt = !info.tagName.equalsIgnoreCase(skipped)
+                                && AppUpdateHelper.shouldAutoPrompt(info.tagName,
+                                        store != null ? store.getUpdatePopupMutedTag() : "",
+                                        store != null ? store.getUpdatePopupMutedUntil() : 0L,
+                                        System.currentTimeMillis());
+                        if (userInitiated || autoPrompt) {
                             showUpdateDialog(info);
                         }
                     } else {
@@ -3966,7 +3981,9 @@ public class MainActivity extends AppCompatActivity {
         dialog.setContentView(content);
         dialog.setCanceledOnTouchOutside(true);
 
+        final boolean[] updateChosen = {false};
         btnNow.setOnClickListener(v -> {
+            updateChosen[0] = true;
             dialog.dismiss();
             if (drawerLayout != null && drawerLayout.isDrawerOpen(drawerContent)) {
                 drawerLayout.closeDrawer(drawerContent);
@@ -3984,6 +4001,11 @@ public class MainActivity extends AppCompatActivity {
         });
         dialog.setOnDismissListener(d -> {
             if (activeUpdateDialog == dialog) activeUpdateDialog = null;
+            // 没选「立即更新」就关掉弹窗：同一版本 24 小时内不再自动弹（手动检查不受影响）
+            if (!updateChosen[0] && store != null) {
+                store.setUpdatePopupMuted(info.tagName,
+                        System.currentTimeMillis() + AppUpdateHelper.POPUP_MUTE_MS);
+            }
         });
 
         Window w = dialog.getWindow();
@@ -4016,7 +4038,7 @@ public class MainActivity extends AppCompatActivity {
         final String fileName = (info.apkName != null && !info.apkName.isEmpty())
                 ? info.apkName : ("muse-launcher-" + info.tagName + ".apk");
         final File destFile = new File(new File(getCacheDir(), "updates"), fileName);
-        final String proxy = currentAccountProxy();
+        final String proxy = updateProxy();
         final long[] lastUiAt = {0L};
 
         showDownloadProgressBanner(UPDATE_DOWNLOAD_TOKEN, fileName, 0L, info.apkSizeBytes);

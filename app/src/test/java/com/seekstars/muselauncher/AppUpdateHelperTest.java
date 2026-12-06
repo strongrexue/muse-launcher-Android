@@ -55,11 +55,43 @@ public class AppUpdateHelperTest {
     }
 
     @Test
-    public void shouldAutoCheck_respects24HourCooldown() {
+    public void shouldAutoCheck_respectsSixHourCooldown() {
         long now = 100_000_000L;
+        assertEquals(6L * 60L * 60L * 1000L, AppUpdateHelper.AUTO_CHECK_INTERVAL_MS);
         assertTrue(AppUpdateHelper.shouldAutoCheck(0L, now));
         assertFalse(AppUpdateHelper.shouldAutoCheck(now - 3600_000L, now));
         assertTrue(AppUpdateHelper.shouldAutoCheck(now - AppUpdateHelper.AUTO_CHECK_INTERVAL_MS, now));
+    }
+
+    @Test
+    public void shouldAutoPrompt_mutedSameTagWithin24h() {
+        long now = 100_000_000L;
+        // 从未静音过：照常弹
+        assertTrue(AppUpdateHelper.shouldAutoPrompt("v1.5.11-pmo1", "", 0L, now));
+        assertTrue(AppUpdateHelper.shouldAutoPrompt("v1.5.11-pmo1", null, 0L, now));
+        // 同一版本在静音期内：不弹
+        assertFalse(AppUpdateHelper.shouldAutoPrompt(
+                "v1.5.11-pmo1", "v1.5.11-pmo1", now + 1000L, now));
+        // 静音到期：恢复弹
+        assertTrue(AppUpdateHelper.shouldAutoPrompt(
+                "v1.5.11-pmo1", "v1.5.11-pmo1", now, now));
+        // 新版本不受旧版本静音影响
+        assertTrue(AppUpdateHelper.shouldAutoPrompt(
+                "v1.5.12-pmo1", "v1.5.11-pmo1", now + 1000L, now));
+        // tag 非法不弹
+        assertFalse(AppUpdateHelper.shouldAutoPrompt("", "", 0L, now));
+        assertFalse(AppUpdateHelper.shouldAutoPrompt(null, "", 0L, now));
+    }
+
+    @Test
+    public void resolveUpdateProxy_trimsAndDefaultsToDirect() {
+        assertEquals("", AppUpdateHelper.resolveUpdateProxy(null));
+        assertEquals("", AppUpdateHelper.resolveUpdateProxy(""));
+        assertEquals("", AppUpdateHelper.resolveUpdateProxy("   "));
+        assertEquals("127.0.0.1:7890",
+                AppUpdateHelper.resolveUpdateProxy("  127.0.0.1:7890 "));
+        assertEquals("socks5://user:pass@10.0.0.1:1080",
+                AppUpdateHelper.resolveUpdateProxy("socks5://user:pass@10.0.0.1:1080"));
     }
 
     @Test

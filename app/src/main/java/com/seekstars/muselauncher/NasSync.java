@@ -274,7 +274,8 @@ final class NasSync {
         }
         local.addAll(tombstones);
 
-        SyncHttpClient.Session session = SyncHttpClient.openSession(bases, password);
+        SyncHttpClient.Session session = SyncHttpClient.openSession(
+                bases, store.getSyncUser(), password);
         List<SyncAccount> remote = new ArrayList<>();
         SyncAccount.Doc remoteDoc = null;
         if (session.docBytes != null) {
@@ -302,7 +303,8 @@ final class NasSync {
         for (String id : merged.uploadBgIds) {
             byte[] bytes = localBgBytes.get(id);
             if (bytes != null) {
-                SyncHttpClient.put(session.base, SyncHttpClient.bgPath(id), bytes, password);
+                SyncHttpClient.put(session.base, SyncHttpClient.bgPath(id), bytes,
+                        session.user, password);
             }
         }
         if (merged.docChanged || orderResult.docChanged) {
@@ -314,13 +316,14 @@ final class NasSync {
             out.orderUpdatedAt = orderResult.orderUpdatedAt;
             byte[] encrypted = SyncCrypto.encrypt(password,
                     SyncAccount.docToJson(out).getBytes(StandardCharsets.UTF_8));
-            SyncHttpClient.put(session.base, SyncHttpClient.DOC_PATH, encrypted, password);
+            SyncHttpClient.put(session.base, SyncHttpClient.DOC_PATH, encrypted,
+                    session.user, password);
         }
         Map<String, byte[]> downloadedBg = new HashMap<>();
         for (String id : merged.downloadBgIds) {
             try {
                 byte[] bytes = SyncHttpClient.get(session.base,
-                        SyncHttpClient.bgPath(id), password);
+                        SyncHttpClient.bgPath(id), session.user, password);
                 if (bytes != null) downloadedBg.put(id, bytes);
             } catch (IOException ignored) {
                 // 背景图拉不到不拖垮整轮同步：本地先保持原状，下一轮按 sha 不一致自动重试
@@ -495,12 +498,56 @@ final class NasSync {
 
     private static String describeError(Context ctx, Exception e) {
         if (e instanceof SyncFailure) return e.getMessage();
+        if (e instanceof SyncHttpClient.SessionOpenException) {
+            return describeSessionError(ctx, (SyncHttpClient.SessionOpenException) e);
+        }
         if (e instanceof SyncHttpClient.HttpStatusException) {
             int code = ((SyncHttpClient.HttpStatusException) e).code;
             if (code == 401 || code == 403) return ctx.getString(R.string.err_sync_auth);
             return ctx.getString(R.string.err_sync_http, code);
         }
         return ctx.getString(R.string.err_sync_unreachable);
+    }
+
+    /**
+     * 会话建立失败的人话汇总：先给结论（未填地址 / 认证失败 / 全部不可达），
+     * 再逐个地址列明失败原因（哪个地址、哪类问题），手动与自动同步共用同一份文案。
+     */
+    private static String describeSessionError(Context ctx,
+                                               SyncHttpClient.SessionOpenException e) {
+        if (e.attempts.isEmpty()) return ctx.getString(R.string.err_sync_no_base);
+        String headline;
+        if (e.httpCode == 401 || e.httpCode == 403) {
+            headline = ctx.getString(R.string.err_sync_auth);
+        } else if (e.httpCode > 0) {
+            headline = ctx.getString(R.string.err_sync_http, e.httpCode);
+        } else {
+            headline = ctx.getString(R.string.err_sync_unreachable);
+        }
+        StringBuilder sb = new StringBuilder(headline);
+        for (SyncHttpClient.Attempt a : e.attempts) {
+            sb.append('\n').append(a.base).append(" · ").append(attemptReason(ctx, a));
+        }
+        return sb.toString();
+    }
+
+    private static String attemptReason(Context ctx, SyncHttpClient.Attempt a) {
+        if (a.httpCode > 0) return ctx.getString(R.string.err_sync_http, a.httpCode);
+        if (a.kind == null) return ctx.getString(R.string.err_sync_reason_network);
+        switch (a.kind) {
+            case TIMEOUT:
+                return ctx.getString(R.string.err_sync_reason_timeout);
+            case REFUSED:
+                return ctx.getString(R.string.err_sync_reason_refused);
+            case UNKNOWN_HOST:
+                return ctx.getString(R.string.err_sync_reason_dns);
+            case CLEARTEXT_BLOCKED:
+                return ctx.getString(R.string.err_sync_reason_cleartext);
+            default:
+                return a.detail != null && !a.detail.isEmpty()
+                        ? a.detail
+                        : ctx.getString(R.string.err_sync_reason_network);
+        }
     }
 
     /** 携带已本地化文案的同步失败（口令/文件类问题，与网络层失败区分） */

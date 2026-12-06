@@ -21,7 +21,7 @@ import java.util.Locale;
 
 /**
  * 轻量级应用内在线升级工具（零常驻后台，直接对接 GitHub Releases）：
- * - 支持自动复刻当前账号代理访问 GitHub API 与下载 Release APK，代理失败自动回退直连；
+ * - 支持走「更新专用代理」（全局设置里的独立项）访问 GitHub API 与下载 Release APK，代理失败自动回退直连；
  * - 语义化版本号比较，优先选择正式版 .apk 资产；
  * - 流式分块落盘到 cache/updates/，校验 APK ZIP 头，支持实时进度与随时取消。
  */
@@ -30,8 +30,10 @@ public final class AppUpdateHelper {
     // 更新源已切换到自维护仓库 wdw6733/muse-launcher（CI 构建后发布 Release），常量以 UpdateChecker 为准
     public static final String RELEASES_API_URL = UpdateChecker.RELEASES_API_URL;
     public static final String RELEASES_WEB_URL = UpdateChecker.RELEASES_WEB_URL;
-    /** 自动静默检查更新的最小间隔（24 小时） */
-    public static final long AUTO_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L;
+    /** 自动检查更新的最小间隔（6 小时；距上次成功检查超过该间隔才真查） */
+    public static final long AUTO_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L;
+    /** 更新弹窗被用户关掉后，同一版本不再自动弹的静音时长（24 小时） */
+    public static final long POPUP_MUTE_MS = 24L * 60L * 60L * 1000L;
 
     private AppUpdateHelper() {
     }
@@ -62,6 +64,26 @@ public final class AppUpdateHelper {
     public static boolean shouldAutoCheck(long lastCheckAtMs, long nowMs) {
         if (lastCheckAtMs <= 0L) return true;
         return (nowMs - lastCheckAtMs) >= AUTO_CHECK_INTERVAL_MS;
+    }
+
+    /**
+     * 发现新版后是否自动弹窗：同一版本被用户关掉并在静音期内 → 不弹；
+     * 换了新版本（tag 不同）不受静音影响，照常弹。手动检查不走此判定。
+     */
+    public static boolean shouldAutoPrompt(String tag, String mutedTag,
+                                           long mutedUntilMs, long nowMs) {
+        if (tag == null || tag.isEmpty()) return false;
+        if (mutedTag == null || !tag.equalsIgnoreCase(mutedTag)) return true;
+        return nowMs >= mutedUntilMs;
+    }
+
+    /**
+     * 更新专用代理的生效值：设置里填了什么就用什么（去首尾空白），
+     * 空/null = 直连。格式校验交给 fetch/download 内部的代理解析（与账号代理同一套），
+     * 解析不了时底层自动回退直连，不会把更新查死。
+     */
+    public static String resolveUpdateProxy(String configured) {
+        return configured == null ? "" : configured.trim();
     }
 
     /** 去掉前导 v/V 与首尾空白 */
@@ -161,7 +183,7 @@ public final class AppUpdateHelper {
         }
     }
 
-    /** 拉取最新 Release 元数据（优先使用当前账号代理，代理不通时自动回退直连） */
+    /** 拉取最新 Release 元数据（优先使用传入的更新专用代理，代理不通时自动回退直连） */
     public static ReleaseInfo fetchLatestRelease(String proxyUrl) throws IOException {
         IOException firstErr = null;
         if (proxyUrl != null && !proxyUrl.trim().isEmpty()) {
@@ -202,7 +224,7 @@ public final class AppUpdateHelper {
 
     /**
      * 流式下载 Release APK 到指定文件（先写 .part 再原子重命名），校验 APK ZIP 魔数，
-     * 优先走账号代理，连接失败自动回退直连；支持实时进度与用户取消。
+     * 优先走更新专用代理，连接失败自动回退直连；支持实时进度与用户取消。
      */
     public static File downloadApkToFile(
             String apkUrl,

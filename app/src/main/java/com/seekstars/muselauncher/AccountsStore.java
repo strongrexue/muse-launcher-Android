@@ -30,7 +30,11 @@ public class AccountsStore {
     private static final String KEY_LANGUAGE = "app_language";
     private static final String KEY_SYNC_ENABLED = "nas_sync_enabled";
     private static final String KEY_SYNC_KEY = "nas_sync_key";
+    private static final String KEY_SYNC_USER = "nas_sync_user";
     private static final String KEY_SYNC_BASES = "nas_sync_bases";
+    private static final String KEY_UPDATE_PROXY = "update_proxy";
+    private static final String KEY_UPDATE_POPUP_MUTED_TAG = "update_popup_muted_tag";
+    private static final String KEY_UPDATE_POPUP_MUTED_UNTIL = "update_popup_muted_until";
     private static final String KEY_SYNC_DEVICE_ID = "nas_sync_device_id";
     private static final String KEY_SYNC_LAST_AT = "nas_sync_last_at";
     private static final String KEY_SYNC_LAST_ERROR = "nas_sync_last_error";
@@ -39,9 +43,11 @@ public class AccountsStore {
     private static final String KEY_SYNC_CK_HASHES = "nas_sync_ck_hashes";
     private static final String KEY_SYNC_STAMPED = "nas_sync_stamped";
     private static final String KEY_SYNC_ORDER_UPDATED_AT = "nas_sync_order_updated_at";
-    /** 同步基地址默认值：家里局域网 NAS 优先，其次 NetBird 地址（与 Windows 端一致） */
-    public static final String DEFAULT_SYNC_BASES =
-            "http://192.168.124.251:39281,http://10.99.59.196:39281";
+    /**
+     * 同步基地址默认值：空。地址属用户个人基础设施信息，安装包不预置任何真实地址，
+     * 由用户在设置里填自己的 NAS 地址；老用户本地已存的值不受影响（见 getSyncBases）。
+     */
+    public static final String DEFAULT_SYNC_BASES = "";
 
     private final KeyValueStore prefs;
     private final List<Account> accounts = new ArrayList<>();
@@ -304,6 +310,35 @@ public class AccountsStore {
         prefs.putString(KEY_SKIPPED_UPDATE_TAG, tag == null ? "" : tag.trim());
     }
 
+    /**
+     * 更新专用代理（检查更新 + 下载 APK 专用，格式与账号代理一致）：
+     * 默认空 = 直连；独立偏好，不与任何账号代理混用。
+     */
+    public synchronized String getUpdateProxy() {
+        String v = prefs.getString(KEY_UPDATE_PROXY, "");
+        return v == null ? "" : v;
+    }
+
+    public synchronized void setUpdateProxy(String proxy) {
+        prefs.putString(KEY_UPDATE_PROXY, proxy == null ? "" : proxy.trim());
+    }
+
+    /** 自动更新弹窗被关掉后静音的版本 tag；空 = 没有被静音的版本 */
+    public synchronized String getUpdatePopupMutedTag() {
+        String v = prefs.getString(KEY_UPDATE_POPUP_MUTED_TAG, "");
+        return v == null ? "" : v;
+    }
+
+    /** 自动更新弹窗静音截止时间（ms）；与 muted tag 成对使用 */
+    public synchronized long getUpdatePopupMutedUntil() {
+        return prefs.getLong(KEY_UPDATE_POPUP_MUTED_UNTIL, 0L);
+    }
+
+    public synchronized void setUpdatePopupMuted(String tag, long untilMs) {
+        prefs.putString(KEY_UPDATE_POPUP_MUTED_TAG, tag == null ? "" : tag.trim());
+        prefs.putLong(KEY_UPDATE_POPUP_MUTED_UNTIL, Math.max(0L, untilMs));
+    }
+
     /** 自动审批助手等级（0=关闭，1=仅当前页，2=多账号同步，3=全后台保活；默认 0） */
     public int getAutoApproveLevel() {
         long stored = prefs.getLong(KEY_AUTO_APPROVE_LEVEL, -1L);
@@ -366,14 +401,28 @@ public class AccountsStore {
         prefs.putString(KEY_SYNC_KEY, key == null ? "" : key);
     }
 
-    /** 同步基地址列表（逗号分隔，按顺序尝试）；空 = 用默认值 */
+    /** 同步基地址列表（逗号分隔，按顺序尝试）；从未保存过 = 空（不预置任何地址） */
     public synchronized String getSyncBases() {
         String v = prefs.getString(KEY_SYNC_BASES, "");
-        return v == null || v.trim().isEmpty() ? DEFAULT_SYNC_BASES : v;
+        return v == null ? DEFAULT_SYNC_BASES : v;
     }
 
     public synchronized void setSyncBases(String bases) {
         prefs.putString(KEY_SYNC_BASES, bases == null ? "" : bases.trim());
+    }
+
+    /**
+     * 同步用 WebDAV 用户名：默认空白。连接时空白回退协议默认用户名
+     * （见 SyncHttpClient.resolveAuthUser），老用户无需补填即可继续同步；
+     * 用自己 WebDAV 账号的用户填自己的用户名。
+     */
+    public synchronized String getSyncUser() {
+        String v = prefs.getString(KEY_SYNC_USER, "");
+        return v == null ? "" : v;
+    }
+
+    public synchronized void setSyncUser(String user) {
+        prefs.putString(KEY_SYNC_USER, user == null ? "" : user.trim());
     }
 
     /** 本机同步设备 id（首次同步时生成并固定，写进同步文件供对端识别来源） */
