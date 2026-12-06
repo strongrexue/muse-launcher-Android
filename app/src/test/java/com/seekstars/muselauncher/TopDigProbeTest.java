@@ -7,9 +7,10 @@ import org.junit.Test;
 
 /**
  * TopDigProbe 的接线断言：探针 JS 只能真机验，这里锁住 SCRIPT 的关键片段
- * （活动胶囊匹配、顶部带、媒体/头像清单、命中栈、隐藏嫌疑、防重复执行）
- * 不被误删或改名。结果解码复用 ScrollProbe 的实现，其正确性由
- * ScrollProbeTest 覆盖；本类另测自带 splitForLog 的截断口径。
+ * （活动胶囊匹配、顶部带、媒体/头像清单、命中栈、隐藏嫌疑、防重复执行，
+ * 以及 v2 的 pill/medup/charm/chrome 四段与 cap 的正文排除）不被误删或
+ * 改名。结果解码复用 ScrollProbe 的实现，其正确性由 ScrollProbeTest
+ * 覆盖；本类另测自带 splitForLog 的截断口径。
  */
 public class TopDigProbeTest {
 
@@ -88,6 +89,59 @@ public class TopDigProbeTest {
         assertTrue(s.contains("disp:none"));
         assertTrue(s.contains("vis:hidden"));
         assertTrue(s.contains("h=0"));
+    }
+
+    @Test
+    public void script_dumpsBlurPillsWithStructure() {
+        String s = TopDigProbe.SCRIPT;
+        // v2：全页找 bg-fill-blur 胶囊，完整 class 上限 200 字
+        assertTrue(s.contains("bg-fill-blur"));
+        assertTrue(s.contains("pill 共 "));
+        assertTrue(s.contains("clz(pe,200)"));
+        // 子元素结构深度 2，媒体节点特别标注；向上 3 层父链
+        assertTrue(s.contains("-sub d"));
+        assertTrue(s.contains("<MEDIA>"));
+        assertTrue(s.contains("CANVAS"));
+        assertTrue(s.contains("-up"));
+    }
+
+    @Test
+    public void script_capExcludesMessageBody() {
+        String s = TopDigProbe.SCRIPT;
+        // v2：cap 候选要过 inMsg 排除——祖先链含聊天气泡/消息组的是正文
+        assertTrue(s.contains("function inMsg(e)"));
+        assertTrue(s.contains("hatch-chat-groupable-bubble"));
+        assertTrue(s.contains("group/msg"));
+        assertTrue(s.contains("!inMsg(asc[ci].e)"));
+        assertTrue(s.contains("!inMsg(asc[cj].e)"));
+    }
+
+    @Test
+    public void script_dumpsChromeControlsSublist() {
+        String s = TopDigProbe.SCRIPT;
+        // v2：top 段之外另列控件尺寸元素（高≤130 且宽≤420），按 y,x 排序
+        assertTrue(s.contains("顶部 chrome 控件 共 "));
+        assertTrue(s.contains("height<=130"));
+        assertTrue(s.contains("width<=420"));
+        assertTrue(s.contains("chrome 已截断"));
+    }
+
+    @Test
+    public void script_dumpsMediaParentChains() {
+        String s = TopDigProbe.SCRIPT;
+        // v2：每个媒体补向上父链，定位 0×0 blob 图的容器
+        assertTrue(s.contains("medup"));
+        assertTrue(s.contains("medup 已截断"));
+        assertTrue(s.contains("clz(mc,60)"));
+    }
+
+    @Test
+    public void script_dumpsCharmElementsRegardlessOfVisibility() {
+        String s = TopDigProbe.SCRIPT;
+        // v2：class 含 charm 或 hatch-muse 的元素全列，为 0 也明说
+        assertTrue(s.contains("charm 共 "));
+        assertTrue(s.contains("hatch-muse"));
+        assertTrue(s.contains("不论可见性"));
     }
 
     @Test
