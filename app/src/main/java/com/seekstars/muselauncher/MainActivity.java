@@ -308,6 +308,7 @@ public class MainActivity extends AppCompatActivity {
     private TextView diagDesktopModeButton;
     private TextView diagWideViewportButton;
     private TextView diagEnvSpoofButton;
+    private TextView diagFullSpoofButton;
     /**
      * 桌面模式探针（仅 DIAG）的运行时状态：开启期间被改设置的那个 WebView 与它
      * 的原设置快照（UA / 宽视口 / 概览模式）。全部只存内存、不持久化，App 重启
@@ -344,6 +345,23 @@ public class MainActivity extends AppCompatActivity {
     private boolean envSpoofProbeOn;
     /** 已开启且正等目标 WebView 的 onPageFinished 触发自动扫描 */
     private boolean envSpoofProbeScanArmed;
+    /**
+     * 全伪装探针（仅 DIAG）的运行时状态：桌面模式探针那套宿主设置（UA / 宽视口 /
+     * 概览模式）的快照，加上环境伪装探针那套 document-start 脚本的注册句柄与
+     * 通道标记——本探针是前两者的组合（同一 WebView 上同时施加，脚本用
+     * FullSpoofProbe.COMBINED_SCRIPT = EnvSpoof 三项 + userAgentData 追加）。
+     * 关闭时注销脚本并把设置快照写回。与其余三探针互斥（开一个先关其余）。
+     * 同样只存内存、不持久化，App 重启清零。
+     */
+    private WebView fullSpoofProbeWebView;
+    private String fullSpoofSavedUa;
+    private boolean fullSpoofSavedWideViewPort;
+    private boolean fullSpoofSavedOverviewMode;
+    private ScriptHandler fullSpoofScriptHandler;
+    private boolean fullSpoofUseDocStart;
+    private boolean fullSpoofProbeOn;
+    /** 已开启且正等目标 WebView 的 onPageFinished 触发自动扫描 */
+    private boolean fullSpoofProbeScanArmed;
     private String bannerDownloadToken;
     private boolean bannerShowsApkReady;
     private MediaDownloadHelper.SavedMedia lastSavedMedia;
@@ -515,6 +533,7 @@ public class MainActivity extends AppCompatActivity {
         if (BuildConfig.DIAG) setupDiagDesktopModeButton();
         if (BuildConfig.DIAG) setupDiagWideViewportButton();
         if (BuildConfig.DIAG) setupDiagEnvSpoofButton();
+        if (BuildConfig.DIAG) setupDiagFullSpoofButton();
         downloadBanner = findViewById(R.id.downloadBanner);
         downloadBadge = findViewById(R.id.downloadBadge);
         downloadBadgeIcon = findViewById(R.id.downloadBadgeIcon);
@@ -2220,6 +2239,8 @@ public class MainActivity extends AppCompatActivity {
                 if (BuildConfig.DIAG) maybeInjectWideViewportRewrite(view);
                 // 环境伪装探针回退通道：不支持 DocumentStartScript 时在此尽早注入伪装脚本
                 if (BuildConfig.DIAG) maybeInjectEnvSpoofFallback(view);
+                // 全伪装探针回退通道：同上，注入的是组合脚本（EnvSpoof 三项 + userAgentData）
+                if (BuildConfig.DIAG) maybeInjectFullSpoofFallback(view);
             }
 
             @Override
@@ -2260,6 +2281,7 @@ public class MainActivity extends AppCompatActivity {
                 if (BuildConfig.DIAG) maybeInjectWideViewportRewrite(view);
                 if (BuildConfig.DIAG) maybeRunWideViewportProbeScan(view);
                 if (BuildConfig.DIAG) maybeRunEnvSpoofProbeScan(view);
+                if (BuildConfig.DIAG) maybeRunFullSpoofProbeScan(view);
                 if (a.id != store.getCurrentId()) return;
                 if (webErrored.get((int) a.id, false)) {
                     showErrorOverlay(null); // 错误页已渲染，保持遮罩等用户重试
@@ -2961,6 +2983,8 @@ public class MainActivity extends AppCompatActivity {
         if (wideViewportProbeOn) stopWideViewportProbe();
         // 与环境伪装探针互斥：开本探针前先关掉它（它会自己注销脚本并重载）
         if (envSpoofProbeOn) stopEnvSpoofProbe();
+        // 与全伪装探针互斥：开本探针前先关掉它（它会自己注销脚本、恢复设置并重载）
+        if (fullSpoofProbeOn) stopFullSpoofProbe();
         WebView wv = currentWebView;
         if (wv == null) {
             DiagLog.log("StatusCard", "无当前 WebView，桌面模式探针未开启");
@@ -3096,6 +3120,8 @@ public class MainActivity extends AppCompatActivity {
         if (desktopProbeOn) stopDesktopModeProbe();
         // 与环境伪装探针互斥：开本探针前先关掉它（它会自己注销脚本并重载）
         if (envSpoofProbeOn) stopEnvSpoofProbe();
+        // 与全伪装探针互斥：开本探针前先关掉它（它会自己注销脚本、恢复设置并重载）
+        if (fullSpoofProbeOn) stopFullSpoofProbe();
         WebView wv = currentWebView;
         if (wv == null) {
             DiagLog.log("StatusCard", "无当前 WebView，宽视口探针未开启");
@@ -3233,6 +3259,8 @@ public class MainActivity extends AppCompatActivity {
         // 与桌面模式/宽视口探针互斥：开本探针前先关掉它们（各自会恢复并重载）
         if (desktopProbeOn) stopDesktopModeProbe();
         if (wideViewportProbeOn) stopWideViewportProbe();
+        // 与全伪装探针互斥：开本探针前先关掉它（它会自己注销脚本、恢复设置并重载）
+        if (fullSpoofProbeOn) stopFullSpoofProbe();
         WebView wv = currentWebView;
         if (wv == null) {
             DiagLog.log("StatusCard", "无当前 WebView，环境伪装探针未开启");
@@ -3335,6 +3363,210 @@ public class MainActivity extends AppCompatActivity {
             });
         } catch (Exception e) {
             DiagLog.log("StatusCard", "环境伪装探针执行异常: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 诊断版专用：第六个浮动按钮「测全伪装」，与「抓滚动」（底距 80dp）、
+     * 「抓状态卡」（128dp）、「测桌面渲染」（176dp）、「测宽视口」（224dp）、
+     * 「测环境伪装」（272dp）同列再上移一档（底距 320dp），样式一致。开关式：
+     * 点一次同时施加桌面设置与组合伪装脚本并重载，再点一次全部恢复。仅 DIAG
+     * 创建，正式版零变化。
+     */
+    private void setupDiagFullSpoofButton() {
+        if (!(mainContentArea instanceof FrameLayout)) return;
+        TextView btn = new TextView(this);
+        btn.setText(FullSpoofProbe.BUTTON_TEXT);
+        btn.setTextSize(12);
+        btn.setTextColor(Color.WHITE);
+        btn.setGravity(Gravity.CENTER);
+        btn.setPadding(dp(12), dp(7), dp(12), dp(7));
+        btn.setAlpha(0.85f);
+        btn.setElevation(dp(8));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.BOTTOM | Gravity.END;
+        lp.rightMargin = dp(16);
+        // 与「测环境伪装」（底距 272dp）同列再上移一档：按钮高约 36dp + 12dp 间隔
+        lp.bottomMargin = dp(320);
+        ((FrameLayout) mainContentArea).addView(btn, lp);
+        diagFullSpoofButton = btn;
+        refreshFullSpoofButtonState();
+        btn.setOnClickListener(v -> toggleFullSpoofProbe());
+    }
+
+    /** 全伪装探针按钮的开关态外观：开启时底色变蓝，关闭时与其它探针按钮同款黑。 */
+    private void refreshFullSpoofButtonState() {
+        if (diagFullSpoofButton == null) return;
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(fullSpoofProbeOn ? 0xB31565C0 : 0xB3000000);
+        bg.setCornerRadius(dp(16));
+        diagFullSpoofButton.setBackground(bg);
+    }
+
+    /**
+     * 全伪装探针开关：桌面模式探针（宿主设置）与环境伪装探针（JS 信号）的
+     * 组合版，两个单项都已测过无卡，本探针测「UA + 全部 JS 信号同时桌面化」。
+     * 开启：先与其余三探针互斥关掉它们；再保存当前账号 WebView 的现行设置
+     * （UA / 宽视口 / 概览模式），换上 {@link DesktopModeProbe#DESKTOP_UA} +
+     * 宽视口 + 概览模式；并注册组合 document-start 脚本
+     * {@link FullSpoofProbe#COMBINED_SCRIPT}（= EnvSpoof 三项伪装 +
+     * userAgentData 追加，源规则沿用 {@link EnvSpoofProbe#ORIGIN_RULE}；
+     * 不支持 DOCUMENT_START_SCRIPT 或注册异常时退用 onPageStarted 注入，见
+     * maybeInjectFullSpoofFallback），随后重载；重载完成由 onPageFinished
+     * 挂点触发延时自动扫描（先回读模式行，再跑状态卡扫描）。开启中途异常
+     * 则尽力回滚（注销脚本 + 写回设置），不把 WebView 留在半伪装态。关闭见
+     * stopFullSpoofProbe。状态不持久化，重启清零。
+     */
+    private void toggleFullSpoofProbe() {
+        if (fullSpoofProbeOn) {
+            stopFullSpoofProbe();
+            return;
+        }
+        // 与其余三探针互斥：开本探针前先关掉它们（各自会恢复设置/注销脚本并重载）
+        if (desktopProbeOn) stopDesktopModeProbe();
+        if (wideViewportProbeOn) stopWideViewportProbe();
+        if (envSpoofProbeOn) stopEnvSpoofProbe();
+        WebView wv = currentWebView;
+        if (wv == null) {
+            DiagLog.log("StatusCard", "无当前 WebView，全伪装探针未开启");
+            return;
+        }
+        try {
+            WebSettings s = wv.getSettings();
+            fullSpoofSavedUa = s.getUserAgentString();
+            fullSpoofSavedWideViewPort = s.getUseWideViewPort();
+            fullSpoofSavedOverviewMode = s.getLoadWithOverviewMode();
+            s.setUserAgentString(DesktopModeProbe.DESKTOP_UA);
+            s.setUseWideViewPort(true);
+            s.setLoadWithOverviewMode(true);
+            fullSpoofProbeWebView = wv;
+            fullSpoofUseDocStart = WebViewFeature.isFeatureSupported(
+                    WebViewFeature.DOCUMENT_START_SCRIPT);
+            fullSpoofScriptHandler = null;
+            if (fullSpoofUseDocStart) {
+                try {
+                    fullSpoofScriptHandler = WebViewCompat.addDocumentStartJavaScript(
+                            wv, FullSpoofProbe.COMBINED_SCRIPT,
+                            Collections.singleton(EnvSpoofProbe.ORIGIN_RULE));
+                } catch (Exception e) {
+                    // 注册失败退回 onPageStarted 注入通道，探针照常可用
+                    fullSpoofUseDocStart = false;
+                    fullSpoofScriptHandler = null;
+                }
+            }
+            fullSpoofProbeOn = true;
+            fullSpoofProbeScanArmed = true;
+            refreshFullSpoofButtonState();
+            DiagLog.log("StatusCard", "全伪装探针 已开启（桌面 UA + 宽视口 + JS 环境伪装"
+                    + " + userAgentData，通道="
+                    + (fullSpoofUseDocStart ? "DocumentStartScript" : "onPageStarted 注入")
+                    + "），重载页面，渲染后自动扫描");
+            wv.reload();
+        } catch (Exception e) {
+            // 回滚：注销已注册的脚本并写回原设置，别把 WebView 留在半伪装态
+            if (fullSpoofScriptHandler != null) {
+                try {
+                    fullSpoofScriptHandler.remove();
+                } catch (Exception ignored) {
+                }
+                fullSpoofScriptHandler = null;
+            }
+            try {
+                WebSettings s = wv.getSettings();
+                s.setUserAgentString(fullSpoofSavedUa);
+                s.setUseWideViewPort(fullSpoofSavedWideViewPort);
+                s.setLoadWithOverviewMode(fullSpoofSavedOverviewMode);
+            } catch (Exception ignored) {
+            }
+            fullSpoofProbeOn = false;
+            fullSpoofProbeScanArmed = false;
+            fullSpoofProbeWebView = null;
+            refreshFullSpoofButtonState();
+            DiagLog.log("StatusCard", "全伪装探针开启异常: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 关闭全伪装探针：注销组合 document-start 脚本（或解除武装），把保存的原
+     * 设置写回被武装的 WebView 并重载，状态清零。
+     */
+    private void stopFullSpoofProbe() {
+        WebView wv = fullSpoofProbeWebView;
+        fullSpoofProbeOn = false;
+        fullSpoofProbeScanArmed = false;
+        fullSpoofProbeWebView = null;
+        if (fullSpoofScriptHandler != null) {
+            try {
+                fullSpoofScriptHandler.remove();
+            } catch (Exception ignored) {
+                // WebView 可能已被 LRU 回收销毁，脚本注册随实例一起消失
+            }
+            fullSpoofScriptHandler = null;
+        }
+        refreshFullSpoofButtonState();
+        if (wv != null) {
+            try {
+                WebSettings s = wv.getSettings();
+                s.setUserAgentString(fullSpoofSavedUa);
+                s.setUseWideViewPort(fullSpoofSavedWideViewPort);
+                s.setLoadWithOverviewMode(fullSpoofSavedOverviewMode);
+                wv.reload();
+            } catch (Exception ignored) {
+                // WebView 可能已被 LRU 回收销毁，其设置随实例一起消失，无需恢复
+            }
+        }
+        DiagLog.log("StatusCard", FullSpoofProbe.OFF_LINE);
+    }
+
+    /**
+     * 全伪装探针回退注入挂点：由各账号 WebViewClient 的 onPageStarted 调用
+     * （正式版 BuildConfig.DIAG=false，永不触发）。仅当探针开启、走的是回退
+     * 通道且是被武装的那个 WebView 时，才在此尽早把组合脚本注进新文档；
+     * 脚本本身幂等。局限同环境伪装探针的回退通道，模式行的 spoof 回读会
+     * 如实暴露伪装有没有落地。
+     */
+    private void maybeInjectFullSpoofFallback(WebView view) {
+        if (!fullSpoofProbeOn || fullSpoofUseDocStart) return;
+        if (view != fullSpoofProbeWebView) return;
+        try {
+            view.evaluateJavascript(FullSpoofProbe.COMBINED_SCRIPT, null);
+        } catch (Exception e) {
+            DiagLog.log("StatusCard", "全伪装探针注入异常: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 全伪装探针的自动扫描挂点：由各账号 WebViewClient 的 onPageFinished 调用。
+     * 仅当完成的是被武装的那个 WebView 且扫描待触发时，才延时
+     * {@link FullSpoofProbe#SCAN_DELAY_MS} 毫秒（等 React 渲染）后执行扫描。
+     */
+    private void maybeRunFullSpoofProbeScan(WebView view) {
+        if (!fullSpoofProbeOn || !fullSpoofProbeScanArmed) return;
+        if (view != fullSpoofProbeWebView) return;
+        fullSpoofProbeScanArmed = false;
+        final WebView target = view;
+        mainHandler.postDelayed(() -> runFullSpoofProbeScan(target),
+                FullSpoofProbe.SCAN_DELAY_MS);
+    }
+
+    /**
+     * 延时到点后真正扫描：先回读页面所见 UA / innerWidth / matchMedia /
+     * maxTouchPoints / userAgentData 与四项伪装成败打模式行，再对同一个
+     * WebView 执行状态卡扫描（结果同写 StatusCard 标签，紧跟在模式行之后）。
+     * 延时期间探针被关闭或目标已换则放弃。
+     */
+    private void runFullSpoofProbeScan(WebView wv) {
+        if (!fullSpoofProbeOn || wv != fullSpoofProbeWebView) return;
+        try {
+            wv.evaluateJavascript(FullSpoofProbe.MODE_SCRIPT, raw -> {
+                if (!fullSpoofProbeOn || wv != fullSpoofProbeWebView) return;
+                String text = ScrollProbe.decodeJsStringResult(raw);
+                DiagLog.log("StatusCard", FullSpoofProbe.formatModeLine(text));
+                executeStatusCardProbeOn(wv);
+            });
+        } catch (Exception e) {
+            DiagLog.log("StatusCard", "全伪装探针执行异常: " + e.getClass().getSimpleName());
         }
     }
 
