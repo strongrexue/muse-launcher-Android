@@ -79,4 +79,18 @@ public class ScrollProbeTest {
         assertTrue(ScrollProbe.SCRIPT.contains("未找到可滚候选"));
         assertTrue(ScrollProbe.SCRIPT.contains("可程序滚动"));
     }
+
+    @Test
+    public void script_containsOverlayIframeShadowProbes() {
+        // debug6 新增三段定性探针：覆盖层清单 / iframe 清单 / shadow 深搜 + 结论行
+        assertTrue(ScrollProbe.SCRIPT.contains("无覆盖层"));
+        assertTrue(ScrollProbe.SCRIPT.contains("innerText"));
+        assertTrue(ScrollProbe.SCRIPT.contains("z-index"));
+        assertTrue(ScrollProbe.SCRIPT.contains("contentDocument"));
+        assertTrue(ScrollProbe.SCRIPT.contains("跨源不可读"));
+        assertTrue(ScrollProbe.SCRIPT.contains("shadowRoot"));
+        assertTrue(ScrollProbe.SCRIPT.contains("getRootNode"));
+        assertTrue(ScrollProbe.SCRIPT.contains("深搜: 扫描文本节点"));
+        assertTrue(ScrollProbe.SCRIPT.contains("结论: 面板不在可达 DOM 内（未打开或跨源 iframe）"));
+    }
 }

@@ -50,23 +50,32 @@ public final class ScrollProbe {
 
     /**
      * 探针 JS：自执行函数，整体 try/catch，出错把错误信息作为结果返回。
-     * 结果为紧凑多行文本（约 3000 字符内）：
+     * 结果为紧凑多行文本（约 3000 字符内），分段顺序如下：
      *   env 行（innerWidth/Height、visualViewport、devicePixelRatio）+ url 行；
+     *   「覆盖层清单」：顶层文档里 position 为 fixed、或 absolute 且面积 ≥ 视口
+     *   30% 的元素，按面积降序最多 8 个，各一行几何/计算 z-index/overflow-y
+     *   + innerText 前 40 字——直接看有没有弹层、弹层里有没有「批准记录」字样；
+     *   「iframe 清单」：每个 iframe（最多细列 10 个）一行 src 前 80 字 + rect；
+     *   能读 contentDocument 的在其文档内做锚点搜索（命中给命中元素 + 5 层祖先
+     *   几何），读不到的明确记「跨源不可读」；
+     *   「深搜」：对顶层文档做递归遍历（含 shadowRoot，祖先链可经宿主元素跳出
+     *   shadow 树），找文本含「批准记录」（退而求其次含「批准」）的节点，并报
+     *   实际扫过的文本节点总数——命中则输出 anchor + 最多 10 层祖先几何 + 最近
+     *   可滚祖先的程序滚动测试；计数让「未命中」可量化（扫了几千个节点仍没有，
+     *   才算真不在这棵树里）；
      *   候选滚动容器（scrollHeight 超出 clientHeight 20 以上、且 overflowY 为
-     *   auto/scroll 或 position 为 fixed/absolute）前 6 个，各一行几何+计算样式；
-     *   对第一个候选沿 parentElement 上溯到 body 逐层各一行；
-     *   每个候选与 document.scrollingElement 各做一次程序滚动测试
-     *   （scrollTop += 120 后回读再恢复，判「可程序滚动:是/否」）；
-     *   无候选时记「未找到可滚候选」+ body/documentElement 的高；
-     *   末尾另加「锚点链」：用 TreeWalker 找可见文本含「批准记录」（退而求其次
-     *   含「批准」）的元素，不受候选过滤限制地输出它与最多 10 层祖先的几何，
-     *   并对最近的 overflowY 为 auto/scroll 的祖先做程序滚动测试——面板开着时
-     *   抓到的就是面板自己的滚动容器链，而不是被候选过滤漏掉的弹层。
+     *   auto/scroll 或 position 为 fixed/absolute）前 6 个各一行，对第一个候选
+     *   沿 parentElement 上溯到 body 逐层各一行，每个候选与
+     *   document.scrollingElement 各做一次程序滚动测试（scrollTop += 120 后
+     *   回读再恢复）；无候选时记「未找到可滚候选」+ body/documentElement 的高；
+     *   若顶层深搜与各 iframe 都未命中，最后一行输出结论行。整体超长时先砍
+     *   cand1 祖先链 up4 之后的冗余行，保住前面的定性段与结论行。
      */
     public static final String SCRIPT =
             "(function(){try{"
             + "var L=[];"
-            + "function cs(e,p){try{return getComputedStyle(e).getPropertyValue(p)}catch(x){return '?'}}"
+            + "function cs(e,p){try{var w=(e.ownerDocument&&e.ownerDocument.defaultView)||window;"
+            + "return w.getComputedStyle(e).getPropertyValue(p)}catch(x){return '?'}}"
             + "function ds(e){var r=e.getBoundingClientRect();"
             + "var c=(typeof e.className==='string')?e.className:'';"
             + "return e.tagName+' cls='+c.substring(0,48)"
@@ -74,43 +83,95 @@ public final class ScrollProbe {
             + "+' ch='+e.clientHeight+' sh='+e.scrollHeight"
             + "+' oy='+cs(e,'overflow-y')+' pos='+cs(e,'position')"
             + "+' h='+cs(e,'height')+' mh='+cs(e,'max-height')}"
+            + "function pt(el,nm){if(!el){L.push('prog '+nm+' 无元素');return}"
+            + "var b=el.scrollTop;el.scrollTop=b+120;var a=el.scrollTop;el.scrollTop=b;"
+            + "L.push('prog '+nm+' 可程序滚动:'+(a!==b?'是':'否')+' '+b+'->'+a)}"
+            + "function hostOf(el){try{var r=el.getRootNode();"
+            + "return (r&&r.host)?r.host:null}catch(x){return null}}"
+            + "function deepFind(root){"
+            + "var scanned=0,hitF=null,hitP=null;"
+            + "if(!root)return{scanned:0,hit:null,partial:false};"
+            + "var stack=[root];"
+            + "while(stack.length){"
+            + "var n=stack.pop();if(!n)continue;"
+            + "if(n.nodeType===3){scanned++;var v=n.nodeValue||'';"
+            + "if(v.indexOf('批准记录')>=0){if(!hitF)hitF=n}"
+            + "else if(v.indexOf('批准')>=0){if(!hitP)hitP=n}}"
+            + "var chn=n.childNodes;"
+            + "if(chn)for(var j=chn.length-1;j>=0;j--)stack.push(chn[j]);"
+            + "if(n.nodeType===1&&n.shadowRoot)stack.push(n.shadowRoot)}"
+            + "if(hitF)return{scanned:scanned,hit:hitF,partial:false};"
+            + "if(hitP)return{scanned:scanned,hit:hitP,partial:true};"
+            + "return{scanned:scanned,hit:null,partial:false}}"
+            + "function chainUp(el,prefix,max){"
+            + "var n=0,cur=el.parentElement||hostOf(el);"
+            + "while(cur&&n<max){L.push(prefix+n+' '+ds(cur));"
+            + "if(cur.tagName==='BODY')break;"
+            + "cur=cur.parentElement||hostOf(cur);n++}}"
             + "var vv=window.visualViewport;"
             + "L.push('env iw='+innerWidth+' ih='+innerHeight+' dpr='+devicePixelRatio"
             + "+(vv?(' vv='+Math.round(vv.width)+'x'+Math.round(vv.height)+' s='+vv.scale):' vv=none'));"
             + "L.push('url='+location.href.substring(0,90));"
+            + "var anyHit=false;"
+            + "var vw=innerWidth,vh=innerHeight,OV=[],allE=document.querySelectorAll('*'),oi,oe,opos,orect;"
+            + "for(oi=0;oi<allE.length;oi++){oe=allE[oi];opos=cs(oe,'position');"
+            + "if(opos!=='fixed'&&opos!=='absolute')continue;"
+            + "orect=oe.getBoundingClientRect();"
+            + "if(opos==='absolute'&&orect.width*orect.height<0.3*vw*vh)continue;"
+            + "OV.push({e:oe,r:orect,area:orect.width*orect.height,pos:opos})}"
+            + "OV.sort(function(a,b){return b.area-a.area});"
+            + "if(!OV.length)L.push('ov 无覆盖层');"
+            + "for(oi=0;oi<OV.length&&oi<8;oi++){var ov=OV[oi];"
+            + "var otxt=((ov.e.innerText||'').replace(/\\s+/g,' ')).substring(0,40);"
+            + "var ocls=(typeof ov.e.className==='string')?ov.e.className:'';"
+            + "L.push('ov'+(oi+1)+' '+ov.e.tagName+' cls='+ocls.substring(0,40)"
+            + "+' rect='+Math.round(ov.r.width)+'x'+Math.round(ov.r.height)"
+            + "+' z='+cs(ov.e,'z-index')+' oy='+cs(ov.e,'overflow-y')"
+            + "+' pos='+ov.pos+' txt='+otxt)}"
+            + "var frs=document.querySelectorAll('iframe'),k,fel,frect,fdoc,fres;"
+            + "L.push('ifr 共 '+frs.length+' 个');"
+            + "for(k=0;k<frs.length&&k<10;k++){fel=frs[k];frect=fel.getBoundingClientRect();"
+            + "var fline='ifr'+(k+1)+' src='+(fel.src||'').substring(0,80)"
+            + "+' rect='+Math.round(frect.width)+'x'+Math.round(frect.height);"
+            + "fdoc=null;try{fdoc=fel.contentDocument}catch(x){}"
+            + "if(!fdoc||!fdoc.body){L.push(fline+' 跨源不可读');continue}"
+            + "fres=deepFind(fdoc.body);"
+            + "if(fres.hit){anyHit=true;var fa=fres.hit.parentElement;"
+            + "L.push(fline+' 命中'+(fres.partial?'「批准」':'「批准记录」'));"
+            + "L.push('ifr'+(k+1)+' anchor '+ds(fa));"
+            + "chainUp(fa,'ifr'+(k+1)+' aup',5)}"
+            + "else L.push(fline+' 可读未命中(扫 '+fres.scanned+' 文本节点)')}"
+            + "var deep=deepFind(document.body||document.documentElement),anchor=null;"
+            + "if(deep.hit){anyHit=true;anchor=deep.hit.parentElement;"
+            + "L.push('深搜: 扫描文本节点 '+deep.scanned+' 个,命中'+(deep.partial?'「批准」':'「批准记录」'))}"
+            + "else L.push('深搜: 扫描文本节点 '+deep.scanned+' 个,未命中');"
+            + "if(anchor){"
+            + "L.push('anchor '+ds(anchor));"
+            + "var au=anchor.parentElement||hostOf(anchor),ad=0,at=false;"
+            + "while(au&&ad<10){L.push('aup'+ad+' '+ds(au));"
+            + "var aoy=cs(au,'overflow-y');"
+            + "if(!at&&(aoy==='auto'||aoy==='scroll')){pt(au,'aup'+ad);at=true}"
+            + "if(au===document.body)break;au=au.parentElement||hostOf(au);ad++}"
+            + "if(!at)L.push('prog anchor链 无 auto/scroll 祖先');"
+            + "}"
             + "var all=document.querySelectorAll('*'),C=[],i,e,oy,pos;"
             + "for(i=0;i<all.length&&C.length<6;i++){e=all[i];if(!e.clientHeight)continue;"
             + "if(e.scrollHeight>e.clientHeight+20){oy=cs(e,'overflow-y');pos=cs(e,'position');"
             + "if(oy==='auto'||oy==='scroll'||pos==='fixed'||pos==='absolute')C.push(e)}}"
-            + "function pt(el,nm){if(!el){L.push('prog '+nm+' 无元素');return}"
-            + "var b=el.scrollTop;el.scrollTop=b+120;var a=el.scrollTop;el.scrollTop=b;"
-            + "L.push('prog '+nm+' 可程序滚动:'+(a!==b?'是':'否')+' '+b+'->'+a)}"
+            + "var upStart=-1,upCount=0;"
             + "if(!C.length){L.push('未找到可滚候选');"
             + "var de=document.documentElement,bd=document.body;"
             + "if(de)L.push('docEl ch='+de.clientHeight+' sh='+de.scrollHeight);"
             + "if(bd)L.push('body ch='+bd.clientHeight+' sh='+bd.scrollHeight)}"
             + "else{for(i=0;i<C.length;i++)L.push('cand'+(i+1)+' '+ds(C[i]));"
-            + "var up=C[0].parentElement,d=0;"
-            + "while(up&&d<10){L.push('up'+d+' '+ds(up));"
+            + "var up=C[0].parentElement,d=0;upStart=L.length;"
+            + "while(up&&d<10){L.push('up'+d+' '+ds(up));upCount++;"
             + "if(up===document.body)break;up=up.parentElement;d++}"
             + "for(i=0;i<C.length;i++)pt(C[i],'cand'+(i+1));"
             + "pt(document.scrollingElement,'scrollEl')}"
-            + "var anchor=null;"
-            + "try{"
-            + "var tw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT),nd;"
-            + "while(nd=tw.nextNode()){if((nd.nodeValue||'').indexOf('批准记录')>=0){anchor=nd.parentElement;break}}"
-            + "if(!anchor){tw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);"
-            + "while(nd=tw.nextNode()){if((nd.nodeValue||'').indexOf('批准')>=0){anchor=nd.parentElement;break}}}"
-            + "}catch(x){}"
-            + "if(anchor){"
-            + "L.push('anchor '+ds(anchor));"
-            + "var au=anchor.parentElement,ad=0,at=false;"
-            + "while(au&&ad<10){L.push('aup'+ad+' '+ds(au));"
-            + "var aoy=cs(au,'overflow-y');"
-            + "if(!at&&(aoy==='auto'||aoy==='scroll')){pt(au,'aup'+ad);at=true}"
-            + "if(au===document.body)break;au=au.parentElement;ad++}"
-            + "if(!at)L.push('prog anchor链 无 auto/scroll 祖先');"
-            + "}else{L.push('未找到批准记录锚点')}"
+            + "var joined=L.join('\\n');"
+            + "while(joined.length>2900&&upCount>4){L.splice(upStart+4,1);upCount--;joined=L.join('\\n')}"
+            + "if(!anyHit)L.push('结论: 面板不在可达 DOM 内（未打开或跨源 iframe）');"
             + "return L.join('\\n');"
             + "}catch(e){return 'probe-error: '+((e&&e.message)||e)}})()";
 
