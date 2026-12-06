@@ -59,4 +59,35 @@ public final class WideLayoutHelper {
         if (factor <= 1.0) return 1.0f;
         return (float) (1.0 / factor);
     }
+
+    /**
+     * 宽布局应用态判据（debug25 起，MainActivity.updateWideLayout 的状态
+     * 唯一来源）：WebView 的 View 缩放被设为 1/factor（用户机约 0.54），
+     * 明显小于 1 即已应用；恢复态恒为 1.0f。
+     */
+    public static boolean isWideApplied(float scaleX) {
+        return scaleX < 0.999f;
+    }
+
+    /**
+     * debug26 闸门：宽布局生效时原生悬浮卡必须隐藏——宽布局下真卡已在
+     * 页内顶部正中渲染，悬浮卡恰好同位压在它上面（topMargin 6dp +
+     * elevation + bringToFront），会把用户点真卡的点击吃掉（debug25
+     * 真机实测：卡出来了、点它没反应）。判定只看宽布局状态，不依赖
+     * 探针 nativeCard（它在 debug25 真机上没生效）。
+     */
+    public static boolean shouldHideCard(boolean wideApplied) {
+        return wideApplied;
+    }
+
+    /** 宽布局时的文字缩放（%）：布局 CSS 宽撑到 768 后字偏小，放大补回可读/可点尺寸（debug26） */
+    public static final int TEXT_ZOOM_WIDE = 125;
+
+    /** 正常（非宽布局）文字缩放（%），恢复分支用 */
+    public static final int TEXT_ZOOM_NORMAL = 100;
+
+    /** updateWideLayout 应用分支取 {@link #TEXT_ZOOM_WIDE}、恢复分支取 {@link #TEXT_ZOOM_NORMAL} */
+    public static int textZoomFor(boolean wide) {
+        return wide ? TEXT_ZOOM_WIDE : TEXT_ZOOM_NORMAL;
+    }
 }

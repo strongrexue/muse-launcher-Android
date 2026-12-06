@@ -87,4 +87,40 @@ public class WideLayoutHelperTest {
         assertEquals(1.0f, WideLayoutHelper.viewScale(1.0), 0.0f);
         assertEquals(1.0f, WideLayoutHelper.viewScale(0.5), 0.0f);
     }
+
+    // ---------- debug26：宽布局应用态判据 + 悬浮卡闸门 ----------
+
+    @Test
+    public void isWideApplied_scaleClearlyBelowOne() {
+        // 用户机应用后 scaleX = 1/1.8667 ≈ 0.536
+        double f = WideLayoutHelper.computeFactor(1080, 2.625f);
+        assertTrue(WideLayoutHelper.isWideApplied(WideLayoutHelper.viewScale(f)));
+        assertTrue(WideLayoutHelper.isWideApplied(0.998f));
+        // 恢复态/未应用恒为 1.0；阈值 0.999 本身不算应用
+        assertFalse(WideLayoutHelper.isWideApplied(1.0f));
+        assertFalse(WideLayoutHelper.isWideApplied(0.999f));
+    }
+
+    @Test
+    public void shouldHideCard_followsWideStateOnly() {
+        assertTrue(WideLayoutHelper.shouldHideCard(true));
+        assertFalse(WideLayoutHelper.shouldHideCard(false));
+        // 组合口径（refreshThreadStatusCard 闸门的实际入参形态）：
+        // 宽布局态 → 卡必隐藏；正常态 → 不强制隐藏、走原有显示逻辑
+        assertTrue(WideLayoutHelper.shouldHideCard(
+                WideLayoutHelper.isWideApplied(0.536f)));
+        assertFalse(WideLayoutHelper.shouldHideCard(
+                WideLayoutHelper.isWideApplied(1.0f)));
+    }
+
+    // ---------- debug26：文字缩放应用/恢复 ----------
+
+    @Test
+    public void textZoom_wideBoostsTo125AndNormalRestores100() {
+        assertEquals(125, WideLayoutHelper.TEXT_ZOOM_WIDE);
+        assertEquals(100, WideLayoutHelper.TEXT_ZOOM_NORMAL);
+        // updateWideLayout 应用分支 / 恢复分支的取值
+        assertEquals(WideLayoutHelper.TEXT_ZOOM_WIDE, WideLayoutHelper.textZoomFor(true));
+        assertEquals(WideLayoutHelper.TEXT_ZOOM_NORMAL, WideLayoutHelper.textZoomFor(false));
+    }
 }

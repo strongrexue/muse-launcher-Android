@@ -4325,14 +4325,21 @@ public class MainActivity extends AppCompatActivity {
      *
      * 挂钩：各账号 WebViewClient 的 onPageStarted / doUpdateVisitedHistory
      * （SPA 跳转）/ onPageFinished 兜底 + switchTo 切号校正。应用状态以
-     * WebView 自身 scaleX 为准（<0.999 视为已应用），不另存集合——WebView
-     * 重建/驱逐后新 View 天然是未应用态，状态不会串号。本方法幂等，
-     * want 与现状一致时直接返回。纯计算在 WideLayoutHelper。
+     * WebView 自身 scaleX 为准（判据 WideLayoutHelper.isWideApplied），
+     * 不另存集合——WebView 重建/驱逐后新 View 天然是未应用态，状态不
+     * 会串号。本方法幂等，want 与现状一致时直接返回。纯计算在
+     * WideLayoutHelper。
+     *
+     * debug26 两点：①应用时同步 setTextZoom(125) 把撑宽后变小的字放大、
+     * 恢复时设回 100（用户实测 debug25 字体太小、不好操作；布局 CSS 宽
+     * 不能降，真卡就卡在 768 断点上）；②状态实际切换且是当前页时立即
+     * refreshThreadStatusCard()——开宽布局的瞬间把正压在真卡上的悬浮卡
+     * 收掉（refresh 内有宽布局闸门），不等下一次活动回传。
      */
     private void updateWideLayout(WebView wv, long accountId, String url) {
         if (wv == null) return;
         boolean want = WideLayoutHelper.isRealThreadUrl(url);
-        boolean applied = wv.getScaleX() < 0.999f;
+        boolean applied = WideLayoutHelper.isWideApplied(wv.getScaleX());
         if (want == applied) return;
         if (want) {
             int baseW = webContainer != null ? webContainer.getWidth() : 0;
@@ -4357,11 +4364,14 @@ public class MainActivity extends AppCompatActivity {
             float scale = WideLayoutHelper.viewScale(factor);
             wv.setScaleX(scale);
             wv.setScaleY(scale);
+            // debug26：布局撑宽后字变小，文字放大补回可读/可点尺寸（恢复分支设回 100）
+            wv.getSettings().setTextZoom(WideLayoutHelper.textZoomFor(true));
             if (BuildConfig.DIAG) {
                 DiagLog.log("CharmCard", "wide on acct=" + accountId
                         + " factor=" + (Math.round(factor * 1000.0) / 1000.0)
                         + " base=" + baseW + "x" + baseH
-                        + " layout=" + flp.width + "x" + flp.height);
+                        + " layout=" + flp.width + "x" + flp.height
+                        + " tz=" + WideLayoutHelper.textZoomFor(true));
             }
         } else {
             ViewGroup.LayoutParams lp = wv.getLayoutParams();
@@ -4374,14 +4384,21 @@ public class MainActivity extends AppCompatActivity {
             wv.setScaleY(1f);
             wv.setPivotX(0f);
             wv.setPivotY(0f);
+            // debug26：文字缩放同步恢复
+            wv.getSettings().setTextZoom(WideLayoutHelper.textZoomFor(false));
             if (BuildConfig.DIAG) {
                 DiagLog.log("CharmCard", "wide off acct=" + accountId);
             }
         }
+        // debug26：状态刚切换且正是当前显示的页 → 立即重判悬浮卡显隐
+        // （开启瞬间收卡、关闭后按原逻辑恢复显示）；refresh 内部自带空守卫。
+        if (wv == currentWebView) refreshThreadStatusCard();
     }
 
     /**
      * 悬浮状态卡显隐/内容总判定（幂等，媒体去重在 View 内）：
+     * debug26 前置闸门：当前 WebView 处于宽布局应用态时强制隐藏（真卡
+     * 已在页内、悬浮卡同位会吃掉它的点击），优先于下面全部判定。
      * 当前页是真实旁聊（/thread/<id>，排除 new）+ 该页活动报告已到且与
      * 当前 thread 对得上且页面没有原生卡 + 该账号有采集数据（助手名 +
      * 任一可用媒体）才显示；其余一律隐藏。
@@ -4395,6 +4412,17 @@ public class MainActivity extends AppCompatActivity {
     private void refreshThreadStatusCard() {
         ThreadStatusCardView card = threadStatusCardView;
         if (card == null || charmStore == null || store == null) return;
+        // debug26 闸门：宽布局生效时真卡已在页内顶部正中渲染，悬浮卡恰好
+        // 同位压在它上面会吃掉点击（debug25 真机：卡出来了、点它没反应，
+        // 用户明确要求去掉）——强制隐藏，判定只看当前 WebView 的宽布局
+        // 状态，不依赖探针 nativeCard（它在 debug25 真机上没生效）。宽
+        // 布局关闭/离开旁聊后本闸门自然放行，下方原有显示逻辑恢复。
+        if (WideLayoutHelper.shouldHideCard(currentWebView != null
+                && WideLayoutHelper.isWideApplied(currentWebView.getScaleX()))) {
+            card.hideCard();
+            logCharmCardDiag("hide", "wide-layout", "none", "");
+            return;
+        }
         Account cur = store.findById(store.getCurrentId());
         String url = currentWebView != null ? currentWebView.getUrl() : null;
         String tid = url != null ? MuseUrlHelper.threadId(url) : null;
