@@ -10,8 +10,8 @@ android {
         applicationId "com.seekstars.muselauncher"
         minSdk 29
         targetSdk 34
-        versionCode 21
-        versionName "1.5.14-pmo1"
+        versionCode 22
+        versionName "1.5.15-pmo1"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         // 诊断打点总开关：仅 diag 变体为 true，其余构建一律 false（正式版零行为变化）
         buildConfigField "boolean", "DIAG", "false"

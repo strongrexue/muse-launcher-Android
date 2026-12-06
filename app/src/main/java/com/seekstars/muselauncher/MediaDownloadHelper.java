@@ -219,10 +219,58 @@ public final class MediaDownloadHelper {
         registerMime("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
         registerMime("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation");
 
+        // 旧版 Office、安装包、电子书
+        registerMime("doc", "application/msword");
+        registerMime("xls", "application/vnd.ms-excel");
+        registerMime("ppt", "application/vnd.ms-powerpoint");
+        registerMime("apk", "application/vnd.android.package-archive");
+        registerMime("epub", "application/epub+zip");
+        registerMime("mobi", "application/x-mobipocket-ebook");
+
+        // 压缩与磁盘镜像（tgz 与 gz 共用 application/gzip，mime→ext 保持 gz，
+        // tgz 只登记 ext→mime，避免无名 gzip 下载被误标 .tgz）
+        registerMime("7z", "application/x-7z-compressed");
+        registerMime("rar", "application/vnd.rar");
+        registerMime("tar", "application/x-tar");
+        registerMime("gz", "application/gzip");
+        EXT_TO_MIME.put("tgz", "application/gzip");
+        registerMime("bz2", "application/x-bzip2");
+        registerMime("xz", "application/x-xz");
+        registerMime("iso", "application/x-iso9660-image");
+        registerMime("dmg", "application/x-apple-diskimage");
+
+        // 补充图片/视频/音频后缀
+        registerMime("ico", "image/x-icon");
+        registerMime("tif", "image/tiff");
+        registerMime("tiff", "image/tiff");
+        registerMime("avi", "video/x-msvideo");
+        registerMime("aac", "audio/aac");
+        registerMime("opus", "audio/opus");
+        registerMime("wma", "audio/x-ms-wma");
+        registerMime("mid", "audio/midi");
+        registerMime("midi", "audio/midi");
+
+        // 文档与文本类
+        registerMime("rtf", "application/rtf");
+        registerMime("odt", "application/vnd.oasis.opendocument.text");
+        registerMime("ods", "application/vnd.oasis.opendocument.spreadsheet");
+        registerMime("odp", "application/vnd.oasis.opendocument.presentation");
+        registerMime("xml", "application/xml");
+        registerMime("yaml", "application/yaml");
+        registerMime("yml", "application/yaml");
+        registerMime("toml", "application/toml");
+        registerMime("log", "text/plain");
+        registerMime("sh", "application/x-sh");
+        registerMime("jar", "application/java-archive");
+
         // 优先后缀（覆盖上面可能后注册的别名）
         MIME_TO_EXT.put("image/jpeg", "jpg");
         MIME_TO_EXT.put("video/mp4", "mp4");
         MIME_TO_EXT.put("text/html", "html");
+        // 常见别名 MIME 的回补后缀
+        MIME_TO_EXT.put("application/x-rar-compressed", "rar");
+        MIME_TO_EXT.put("application/x-gzip", "gz");
+        MIME_TO_EXT.put("text/xml", "xml");
     }
 
     private static void registerMime(String ext, String mime) {
@@ -243,6 +291,14 @@ public final class MediaDownloadHelper {
         String stem = (defaultStem != null && !defaultStem.isEmpty())
                 ? defaultStem : defaultTimestampStem();
         String finalName = ensureExtension(sanitizeFileName(rawName, stem), mime);
+        if (extensionOf(finalName) == null) {
+            // 所有信号用尽仍无后缀：补 .bin，绝不落一个无后缀文件
+            // （已有未知后缀的名字 extensionOf 非空，保持原样不动）
+            if (finalName.endsWith(".")) {
+                finalName = finalName.substring(0, finalName.length() - 1);
+            }
+            finalName = finalName + ".bin";
+        }
         Category cat = classifyCategory(mime);
         String relPath;
         if (cat == Category.IMAGE) {
@@ -278,6 +334,11 @@ public final class MediaDownloadHelper {
             }
         }
 
+        // 签名链接把真实 Content-Type 放在 response-content-type 查询参数里：
+        // 服务器 rawMimeType 已是兜底值时，它比纯后缀推断更可信
+        String queryMime = cleanMime(queryParam(url, "response-content-type"));
+        if (!isGenericMime(queryMime)) return queryMime;
+
         String ext = extensionOf(fileName);
         if (ext != null) {
             String mapped = EXT_TO_MIME.get(ext);
@@ -295,24 +356,79 @@ public final class MediaDownloadHelper {
     }
 
     static String extractFileName(String url, String contentDisposition) {
-        if (contentDisposition != null && !contentDisposition.isEmpty()) {
-            Matcher mStar = CD_FILENAME_STAR.matcher(contentDisposition);
-            if (mStar.find()) {
-                String decoded = urlDecodeSafe(mStar.group(1).trim());
-                if (!decoded.isEmpty()) return decoded;
-            }
-            Matcher mQuoted = CD_FILENAME_QUOTED.matcher(contentDisposition);
-            if (mQuoted.find()) {
-                String val = urlDecodeSafe(mQuoted.group(1).trim());
-                if (!val.isEmpty()) return val;
-            }
-            Matcher mPlain = CD_FILENAME_PLAIN.matcher(contentDisposition);
-            if (mPlain.find()) {
-                String val = urlDecodeSafe(mPlain.group(1).trim());
-                if (!val.isEmpty()) return val;
+        // 1) 响应头 Content-Disposition（最高优先，口径不变）
+        String fromHeader = fileNameFromContentDisposition(contentDisposition);
+        if (fromHeader != null) return fromHeader;
+        // 2) 对象存储签名链接：真实 CD 整体 URL 编码后放在查询参数里，
+        //    解码一次即还原成响应头形态，复用同一套匹配逻辑
+        String fromQueryCd = fileNameFromContentDisposition(
+                queryParam(url, "response-content-disposition"));
+        if (fromQueryCd != null) return fromQueryCd;
+        // 3) 显式文件名查询参数（部分下载服务用 filename=/download=/name= 传名）
+        for (String key : new String[]{"filename", "download", "name"}) {
+            String v = queryParam(url, key);
+            if (v != null) {
+                String base = baseNameOnly(v);
+                if (base != null) return base;
             }
         }
+        // 4) URL 路径最后一段（既有兜底）
         return extractUrlPathName(url);
+    }
+
+    /** 从一段 Content-Disposition 文本里按 filename* > filename="..." > filename=... 取文件名 */
+    private static String fileNameFromContentDisposition(String contentDisposition) {
+        if (contentDisposition == null || contentDisposition.isEmpty()) return null;
+        Matcher mStar = CD_FILENAME_STAR.matcher(contentDisposition);
+        if (mStar.find()) {
+            String decoded = urlDecodeSafe(mStar.group(1).trim());
+            if (!decoded.isEmpty()) return decoded;
+        }
+        Matcher mQuoted = CD_FILENAME_QUOTED.matcher(contentDisposition);
+        if (mQuoted.find()) {
+            String val = urlDecodeSafe(mQuoted.group(1).trim());
+            if (!val.isEmpty()) return val;
+        }
+        Matcher mPlain = CD_FILENAME_PLAIN.matcher(contentDisposition);
+        if (mPlain.find()) {
+            String val = urlDecodeSafe(mPlain.group(1).trim());
+            if (!val.isEmpty()) return val;
+        }
+        return null;
+    }
+
+    /**
+     * 取 URL 查询参数（按原始 query 解析，值只 URL 解码一次，避免 getQuery() 预解码后再解造成双重解码）。
+     * blob:/data: 等无 query 的 URL 返回 null。
+     */
+    private static String queryParam(String url, String key) {
+        if (url == null || url.isEmpty()) return null;
+        try {
+            String rawQuery = URI.create(url.trim()).getRawQuery();
+            if (rawQuery == null || rawQuery.isEmpty()) return null;
+            for (String pair : rawQuery.split("&")) {
+                int eq = pair.indexOf('=');
+                if (eq < 0) continue;
+                if (key.equalsIgnoreCase(urlDecodeSafe(pair.substring(0, eq)))) {
+                    String v = urlDecodeSafe(pair.substring(eq + 1));
+                    if (!v.isEmpty()) return v;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    /** 去掉值里可能带的目录段与首尾引号，只留文件名本身 */
+    private static String baseNameOnly(String v) {
+        String s = v.trim();
+        if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+            s = s.substring(1, s.length() - 1).trim();
+        }
+        int slash = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+        if (slash >= 0) s = s.substring(slash + 1);
+        s = s.trim();
+        return s.isEmpty() ? null : s;
     }
 
     private static String extractUrlPathName(String url) {

@@ -147,6 +147,112 @@ public class MediaDownloadHelperTest {
     }
 
     @Test
+    public void signedUrl_responseContentDisposition_suppliesRealName() {
+        // 对象存储签名链接：路径段是无名对象 ID，真实文件名在查询参数的 CD 里
+        MediaDownloadHelper.Destination d = MediaDownloadHelper.resolveDestination(
+                "https://bucket.s3.amazonaws.com/9f8e7d6c5b4a"
+                        + "?response-content-disposition=attachment%3B%20filename%3D%22%E6%8A%A5%E5%91%8A.pdf%22"
+                        + "&response-content-type=application%2Fpdf&X-Amz-Signature=deadbeef",
+                null,
+                "application/octet-stream",
+                "Muse_test");
+        assertEquals("报告.pdf", d.fileName);
+        assertEquals("application/pdf", d.mimeType);
+        assertEquals(MediaDownloadHelper.Category.DOWNLOAD, d.category);
+        assertEquals("Download/Muse", d.relativePath);
+    }
+
+    @Test
+    public void headerContentDisposition_stillBeatsQueryParams() {
+        MediaDownloadHelper.Destination d = MediaDownloadHelper.resolveDestination(
+                "https://bucket.s3.amazonaws.com/abc"
+                        + "?response-content-disposition=attachment%3B%20filename%3D%22query.pdf%22",
+                "attachment; filename*=UTF-8''%E6%8A%A5%E5%91%8A.pdf",
+                "application/pdf",
+                "Muse_test");
+        assertEquals("报告.pdf", d.fileName);
+    }
+
+    @Test
+    public void queryFilenameParams_supplyName() {
+        MediaDownloadHelper.Destination txt = MediaDownloadHelper.resolveDestination(
+                "https://dl.example.com/get?id=123&filename=notes.txt",
+                null, "application/octet-stream", "Muse_test");
+        assertEquals("notes.txt", txt.fileName);
+        assertEquals("text/plain", txt.mimeType);
+
+        MediaDownloadHelper.Destination xlsx = MediaDownloadHelper.resolveDestination(
+                "https://dl.example.com/get?download=%E6%95%B0%E6%8D%AE.xlsx",
+                null, null, "Muse_test");
+        assertEquals("数据.xlsx", xlsx.fileName);
+        assertEquals("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                xlsx.mimeType);
+    }
+
+    @Test
+    public void expandedMimeTable_suppliesExtensions() {
+        // 无名来源 + 已知 MIME：靠扩表补后缀，不再丢后缀
+        assertEquals("Muse_test.doc", nameForMime("application/msword"));
+        assertEquals("Muse_test.xls", nameForMime("application/vnd.ms-excel"));
+        assertEquals("Muse_test.ppt", nameForMime("application/vnd.ms-powerpoint"));
+        assertEquals("Muse_test.apk", nameForMime("application/vnd.android.package-archive"));
+        assertEquals("Muse_test.epub", nameForMime("application/epub+zip"));
+        assertEquals("Muse_test.7z", nameForMime("application/x-7z-compressed"));
+        assertEquals("Muse_test.rar", nameForMime("application/vnd.rar"));
+        assertEquals("Muse_test.gz", nameForMime("application/gzip"));
+        assertEquals("Muse_test.iso", nameForMime("application/x-iso9660-image"));
+
+        // 反向：路径后缀推 MIME
+        MediaDownloadHelper.Destination epub = MediaDownloadHelper.resolveDestination(
+                "https://cdn.example.com/books/novel.epub", null,
+                "application/octet-stream", "Muse_test");
+        assertEquals("application/epub+zip", epub.mimeType);
+        assertEquals("novel.epub", epub.fileName);
+
+        MediaDownloadHelper.Destination apk = MediaDownloadHelper.resolveDestination(
+                "https://cdn.example.com/app/release.apk", null,
+                "application/octet-stream", "Muse_test");
+        assertEquals("application/vnd.android.package-archive", apk.mimeType);
+        assertEquals("release.apk", apk.fileName);
+    }
+
+    private static String nameForMime(String mime) {
+        return MediaDownloadHelper.resolveDestination(
+                "blob:https://muse.ai/no-name", null, mime, "Muse_test").fileName;
+    }
+
+    @Test
+    public void noSignalsAtAll_fallsBackToBin() {
+        MediaDownloadHelper.Destination d = MediaDownloadHelper.resolveDestination(
+                "https://example.com/download?id=42",
+                null, "application/octet-stream", "Muse_test");
+        assertEquals("Muse_test.bin", d.fileName);
+        assertEquals("application/octet-stream", d.mimeType);
+
+        MediaDownloadHelper.Destination unknown = MediaDownloadHelper.resolveDestination(
+                "blob:https://muse.ai/xyz",
+                null, "application/x-something-custom", "Muse_test");
+        assertEquals("Muse_test.bin", unknown.fileName);
+    }
+
+    @Test
+    public void existingNamingBehavior_preserved() {
+        // 已有未知后缀的名字原样保留，不追加 .bin
+        MediaDownloadHelper.Destination weird = MediaDownloadHelper.resolveDestination(
+                "https://cdn.example.com/files/data.weirdext",
+                null, "application/octet-stream", "Muse_test");
+        assertEquals("data.weirdext", weird.fileName);
+
+        // data: URL 仍按自身 MIME 命名
+        MediaDownloadHelper.Destination data = MediaDownloadHelper.resolveDestination(
+                "data:image/png;base64,iVBORw0KGgo=",
+                null, null, "Muse_test");
+        assertEquals("Muse_test.png", data.fileName);
+        assertEquals("image/png", data.mimeType);
+        assertEquals(MediaDownloadHelper.Category.IMAGE, data.category);
+    }
+
+    @Test
     public void formatBytes_andProgressPercent() {
         assertEquals("0 B", MediaDownloadHelper.formatBytes(-5));
         assertEquals("512 B", MediaDownloadHelper.formatBytes(512));
