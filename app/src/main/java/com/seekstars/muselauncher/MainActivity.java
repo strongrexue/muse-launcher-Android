@@ -305,6 +305,7 @@ public class MainActivity extends AppCompatActivity {
     private TextView diagScrollProbeButton;
     private TextView diagStatusCardButton;
     private TextView diagDesktopModeButton;
+    private TextView diagWideViewportButton;
     /**
      * 桌面模式探针（仅 DIAG）的运行时状态：开启期间被改设置的那个 WebView 与它
      * 的原设置快照（UA / 宽视口 / 概览模式）。全部只存内存、不持久化，App 重启
@@ -317,6 +318,16 @@ public class MainActivity extends AppCompatActivity {
     private boolean desktopProbeOn;
     /** 已开启且正等目标 WebView 的 onPageFinished 触发自动扫描 */
     private boolean desktopProbeScanArmed;
+    /**
+     * 宽视口探针（仅 DIAG）的运行时状态：被武装的那个 WebView。视口改写只存在
+     * 于页面文档内（meta 改写），没有宿主侧设置要快照恢复——关闭时解除武装并
+     * 重载，页面即回到自带 viewport。与桌面模式探针互斥（开一个先关另一个）。
+     * 同样只存内存、不持久化，App 重启清零。
+     */
+    private WebView wideViewportProbeWebView;
+    private boolean wideViewportProbeOn;
+    /** 已开启且正等目标 WebView 的 onPageFinished 触发自动扫描 */
+    private boolean wideViewportProbeScanArmed;
     private String bannerDownloadToken;
     private boolean bannerShowsApkReady;
     private MediaDownloadHelper.SavedMedia lastSavedMedia;
@@ -486,6 +497,7 @@ public class MainActivity extends AppCompatActivity {
         if (BuildConfig.DIAG) setupDiagScrollProbeButton();
         if (BuildConfig.DIAG) setupDiagStatusCardButton();
         if (BuildConfig.DIAG) setupDiagDesktopModeButton();
+        if (BuildConfig.DIAG) setupDiagWideViewportButton();
         downloadBanner = findViewById(R.id.downloadBanner);
         downloadBadge = findViewById(R.id.downloadBadge);
         downloadBadgeIcon = findViewById(R.id.downloadBadgeIcon);
@@ -2188,6 +2200,7 @@ public class MainActivity extends AppCompatActivity {
                 if (a.id == store.getCurrentId()) {
                     updateBackToMuseButton();
                 }
+                if (BuildConfig.DIAG) maybeInjectWideViewportRewrite(view);
             }
 
             @Override
@@ -2224,6 +2237,9 @@ public class MainActivity extends AppCompatActivity {
                 view.evaluateJavascript(MediaDownloadHelper.buildRevokeObjectUrlGuardScript(), null);
                 view.evaluateJavascript(MediaDownloadHelper.buildBlobNameCaptureScript(), null);
                 if (BuildConfig.DIAG) maybeRunDesktopModeProbeScan(view);
+                // 宽视口探针：加载完成再补注一次改写（防页面在加载中重置 meta），并挂自动扫描
+                if (BuildConfig.DIAG) maybeInjectWideViewportRewrite(view);
+                if (BuildConfig.DIAG) maybeRunWideViewportProbeScan(view);
                 if (a.id != store.getCurrentId()) return;
                 if (webErrored.get((int) a.id, false)) {
                     showErrorOverlay(null); // 错误页已渲染，保持遮罩等用户重试
@@ -2921,6 +2937,8 @@ public class MainActivity extends AppCompatActivity {
             stopDesktopModeProbe();
             return;
         }
+        // 与宽视口探针互斥：开本探针前先关掉它（它会自己重载恢复页面视口）
+        if (wideViewportProbeOn) stopWideViewportProbe();
         WebView wv = currentWebView;
         if (wv == null) {
             DiagLog.log("StatusCard", "无当前 WebView，桌面模式探针未开启");
@@ -3001,6 +3019,139 @@ public class MainActivity extends AppCompatActivity {
             });
         } catch (Exception e) {
             DiagLog.log("StatusCard", "桌面模式探针执行异常: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 诊断版专用：第四个浮动按钮「测宽视口」，与「抓滚动」（底距 80dp）、
+     * 「抓状态卡」（128dp）、「测桌面渲染」（176dp）同列再上移一档（底距
+     * 224dp），样式一致。开关式：点一次武装视口改写，再点一次解除。仅 DIAG。
+     */
+    private void setupDiagWideViewportButton() {
+        if (!(mainContentArea instanceof FrameLayout)) return;
+        TextView btn = new TextView(this);
+        btn.setText(WideViewportProbe.BUTTON_TEXT);
+        btn.setTextSize(12);
+        btn.setTextColor(Color.WHITE);
+        btn.setGravity(Gravity.CENTER);
+        btn.setPadding(dp(12), dp(7), dp(12), dp(7));
+        btn.setAlpha(0.85f);
+        btn.setElevation(dp(8));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.BOTTOM | Gravity.END;
+        lp.rightMargin = dp(16);
+        // 与「测桌面渲染」（底距 176dp）同列再上移一档：按钮高约 36dp + 12dp 间隔
+        lp.bottomMargin = dp(224);
+        ((FrameLayout) mainContentArea).addView(btn, lp);
+        diagWideViewportButton = btn;
+        refreshWideViewportButtonState();
+        btn.setOnClickListener(v -> toggleWideViewportProbe());
+    }
+
+    /** 宽视口探针按钮的开关态外观：开启时底色变蓝，关闭时与其它探针按钮同款黑。 */
+    private void refreshWideViewportButtonState() {
+        if (diagWideViewportButton == null) return;
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(wideViewportProbeOn ? 0xB31565C0 : 0xB3000000);
+        bg.setCornerRadius(dp(16));
+        diagWideViewportButton.setBackground(bg);
+    }
+
+    /**
+     * 宽视口探针开关。开启：武装当前账号 WebView（后续每次导航的 onPageStarted
+     * 与 onPageFinished 都由 maybeInjectWideViewportRewrite 注入改写脚本，把页面
+     * viewport meta 改成 width=1024），随后重载当前页（当前 URL 由 reload 沿用，
+     * 无需另存）；重载完成由 onPageFinished 挂点触发延时自动扫描。与桌面模式
+     * 探针互斥：开本探针前先关掉它。关闭见 stopWideViewportProbe。
+     */
+    private void toggleWideViewportProbe() {
+        if (wideViewportProbeOn) {
+            stopWideViewportProbe();
+            return;
+        }
+        // 与桌面模式探针互斥：开本探针前先关掉它（它会自己恢复设置并重载）
+        if (desktopProbeOn) stopDesktopModeProbe();
+        WebView wv = currentWebView;
+        if (wv == null) {
+            DiagLog.log("StatusCard", "无当前 WebView，宽视口探针未开启");
+            return;
+        }
+        wideViewportProbeWebView = wv;
+        wideViewportProbeOn = true;
+        wideViewportProbeScanArmed = true;
+        refreshWideViewportButtonState();
+        DiagLog.log("StatusCard", "宽视口探针 已开启（改写 viewport 为 width="
+                + WideViewportProbe.TARGET_WIDTH + "），重载页面，渲染后自动扫描");
+        wv.reload();
+    }
+
+    /** 关闭宽视口探针：解除武装并重载被武装的 WebView，页面回到自带 viewport。 */
+    private void stopWideViewportProbe() {
+        WebView wv = wideViewportProbeWebView;
+        wideViewportProbeOn = false;
+        wideViewportProbeScanArmed = false;
+        wideViewportProbeWebView = null;
+        refreshWideViewportButtonState();
+        if (wv != null) {
+            try {
+                wv.reload();
+            } catch (Exception ignored) {
+                // WebView 可能已被 LRU 回收销毁，改写只存在于其文档内，随实例一起消失
+            }
+        }
+        DiagLog.log("StatusCard", WideViewportProbe.OFF_LINE);
+    }
+
+    /**
+     * 宽视口改写注入挂点：由各账号 WebViewClient 的 onPageStarted 与
+     * onPageFinished 调用（正式版 BuildConfig.DIAG=false，永不触发）。仅当探针
+     * 开启且是被武装的那个 WebView 时才执行改写脚本，每次注入后把改写前后
+     * innerWidth 回读打一行日志（标签 StatusCard），改没改成一眼可见。
+     */
+    private void maybeInjectWideViewportRewrite(WebView view) {
+        if (!wideViewportProbeOn || view != wideViewportProbeWebView) return;
+        try {
+            view.evaluateJavascript(WideViewportProbe.REWRITE_SCRIPT, raw -> {
+                String text = ScrollProbe.decodeJsStringResult(raw);
+                DiagLog.log("StatusCard", WideViewportProbe.formatRewriteLine(text));
+            });
+        } catch (Exception e) {
+            DiagLog.log("StatusCard", "宽视口探针改写异常: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 宽视口探针的自动扫描挂点：由各账号 WebViewClient 的 onPageFinished 调用。
+     * 仅当完成的是被武装的那个 WebView 且扫描待触发时，才延时
+     * {@link WideViewportProbe#SCAN_DELAY_MS} 毫秒（等页面按新宽度重排并渲染）
+     * 后执行扫描。
+     */
+    private void maybeRunWideViewportProbeScan(WebView view) {
+        if (!wideViewportProbeOn || !wideViewportProbeScanArmed) return;
+        if (view != wideViewportProbeWebView) return;
+        wideViewportProbeScanArmed = false;
+        final WebView target = view;
+        mainHandler.postDelayed(() -> runWideViewportProbeScan(target),
+                WideViewportProbe.SCAN_DELAY_MS);
+    }
+
+    /**
+     * 延时到点后真正扫描：先回读扫描时 innerWidth 打模式行，再对同一个 WebView
+     * 执行状态卡扫描（结果同写 StatusCard 标签，紧跟在模式行之后）。延时期间
+     * 探针被关闭或目标已换则放弃。
+     */
+    private void runWideViewportProbeScan(WebView wv) {
+        if (!wideViewportProbeOn || wv != wideViewportProbeWebView) return;
+        try {
+            wv.evaluateJavascript(WideViewportProbe.MODE_SCRIPT, raw -> {
+                if (!wideViewportProbeOn || wv != wideViewportProbeWebView) return;
+                String text = ScrollProbe.decodeJsStringResult(raw);
+                DiagLog.log("StatusCard", WideViewportProbe.formatModeLine(text));
+                executeStatusCardProbeOn(wv);
+            });
+        } catch (Exception e) {
+            DiagLog.log("StatusCard", "宽视口探针执行异常: " + e.getClass().getSimpleName());
         }
     }
 
