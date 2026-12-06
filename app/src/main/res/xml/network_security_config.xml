@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 全局默认禁止明文 HTTP（与原 usesCleartextTraffic=false 等价），
+     仅对 NAS 同步的两个入口地址放行明文：同步文件本身是 AES-GCM 密文，
+     且这两个地址只在家里局域网 / 本人 NetBird 私有网络内可达。 -->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">192.168.124.251</domain>
+        <domain includeSubdomains="false">10.99.59.196</domain>
+    </domain-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>
