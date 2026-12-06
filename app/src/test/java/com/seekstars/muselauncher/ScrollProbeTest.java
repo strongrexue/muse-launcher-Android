@@ -93,4 +93,17 @@ public class ScrollProbeTest {
         assertTrue(ScrollProbe.SCRIPT.contains("深搜: 扫描文本节点"));
         assertTrue(ScrollProbe.SCRIPT.contains("结论: 面板不在可达 DOM 内（未打开或跨源 iframe）"));
     }
+
+    @Test
+    public void script_containsPanelDumpProbes() {
+        // debug7 新增「弹层内部」段：panel 头 + 后代 BFS 倾卸（pd 格式化）+ 溢出判定
+        assertTrue(ScrollProbe.SCRIPT.contains("'panel '"));
+        assertTrue(ScrollProbe.SCRIPT.contains("panel 无 fixed 弹层可倾卸"));
+        assertTrue(ScrollProbe.SCRIPT.contains("panel 内无溢出节点"));
+        assertTrue(ScrollProbe.SCRIPT.contains("预定任务"));
+        assertTrue(ScrollProbe.SCRIPT.contains("function pd(e)"));
+        assertTrue(ScrollProbe.SCRIPT.contains("firstOver"));
+        assertTrue(ScrollProbe.SCRIPT.contains("sr-only"));
+        assertTrue(ScrollProbe.SCRIPT.contains("repeat(cd2)"));
+    }
 }

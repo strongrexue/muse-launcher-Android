@@ -58,6 +58,13 @@ public final class ScrollProbe {
      *   「iframe 清单」：每个 iframe（最多细列 10 个）一行 src 前 80 字 + rect；
      *   能读 contentDocument 的在其文档内做锚点搜索（命中给命中元素 + 5 层祖先
      *   几何），读不到的明确记「跨源不可读」；
+     *   「弹层内部」：从覆盖层清单里选定目标弹层（优先 innerText 含「预定任务」
+     *   或「批准记录」的 fixed 元素，否则面积最大的 fixed 覆盖层），输出 panel
+     *   头一行后对其后代做 BFS（最多 14 个节点、深度 6，跳过 sr-only 与 0 尺寸
+     *   装饰节点但继续遍历其子节点），逐个量几何/计算样式——抓「列表层长到内容
+     *   高（sh==ch）、被中间层 overflow-hidden 截断、没有一层是真滚动容器」这
+     *   类高度链断裂；后代里第一个溢出节点补程序滚动测试，一个都没有则明记
+     *   「panel 内无溢出节点」；
      *   「深搜」：对顶层文档做递归遍历（含 shadowRoot，祖先链可经宿主元素跳出
      *   shadow 树），找文本含「批准记录」（退而求其次含「批准」）的节点，并报
      *   实际扫过的文本节点总数——命中则输出 anchor + 最多 10 层祖先几何 + 最近
@@ -86,6 +93,13 @@ public final class ScrollProbe {
             + "function pt(el,nm){if(!el){L.push('prog '+nm+' 无元素');return}"
             + "var b=el.scrollTop;el.scrollTop=b+120;var a=el.scrollTop;el.scrollTop=b;"
             + "L.push('prog '+nm+' 可程序滚动:'+(a!==b?'是':'否')+' '+b+'->'+a)}"
+            + "function pd(e){var r=e.getBoundingClientRect();"
+            + "var c=(typeof e.className==='string')?e.className:'';"
+            + "return e.tagName+' cls='+c.substring(0,36)"
+            + "+' rh='+Math.round(r.height)"
+            + "+' ch='+e.clientHeight+' sh='+e.scrollHeight"
+            + "+' oy='+cs(e,'overflow-y')+' pos='+cs(e,'position')"
+            + "+' h='+cs(e,'height')+' mh='+cs(e,'max-height')}"
             + "function hostOf(el){try{var r=el.getRootNode();"
             + "return (r&&r.host)?r.host:null}catch(x){return null}}"
             + "function deepFind(root){"
@@ -141,6 +155,28 @@ public final class ScrollProbe {
             + "L.push('ifr'+(k+1)+' anchor '+ds(fa));"
             + "chainUp(fa,'ifr'+(k+1)+' aup',5)}"
             + "else L.push(fline+' 可读未命中(扫 '+fres.scanned+' 文本节点)')}"
+            + "var panel=null,pk;"
+            + "for(pk=0;pk<OV.length;pk++){if(OV[pk].pos!=='fixed')continue;"
+            + "var ptx=OV[pk].e.innerText||'';"
+            + "if(ptx.indexOf('预定任务')>=0||ptx.indexOf('批准记录')>=0){panel=OV[pk];break}}"
+            + "if(!panel)for(pk=0;pk<OV.length;pk++){if(OV[pk].pos==='fixed'){panel=OV[pk];break}}"
+            + "if(!panel)L.push('panel 无 fixed 弹层可倾卸');"
+            + "else{var pcls=(typeof panel.e.className==='string')?panel.e.className:'';"
+            + "var ptxt2=((panel.e.innerText||'').replace(/\\s+/g,' ')).substring(0,30);"
+            + "L.push('panel '+panel.e.tagName+' cls='+pcls.substring(0,40)"
+            + "+' rect='+Math.round(panel.r.width)+'x'+Math.round(panel.r.height)"
+            + "+' oy='+cs(panel.e,'overflow-y')+' pos='+panel.pos+' txt='+ptxt2);"
+            + "var Q=[],qk,shown=0,firstOver=null;"
+            + "for(qk=0;qk<panel.e.children.length;qk++)Q.push({e:panel.e.children[qk],d:1});"
+            + "while(Q.length&&shown<14){var cur=Q.shift(),ce=cur.e,cd2=cur.d;"
+            + "var cr2=ce.getBoundingClientRect();"
+            + "var ccl=(typeof ce.className==='string')?ce.className:'';"
+            + "var skip=(ccl.indexOf('sr-only')>=0)||(cr2.width===0&&cr2.height===0);"
+            + "if(!skip){shown++;L.push('p'+cd2+' '+'  '.repeat(cd2)+pd(ce));"
+            + "if(!firstOver&&ce.scrollHeight>ce.clientHeight+20)firstOver=ce}"
+            + "if(cd2<6){for(qk=0;qk<ce.children.length;qk++)Q.push({e:ce.children[qk],d:cd2+1})}}"
+            + "if(firstOver)pt(firstOver,'panel');"
+            + "else L.push('panel 内无溢出节点')}"
             + "var deep=deepFind(document.body||document.documentElement),anchor=null;"
             + "if(deep.hit){anyHit=true;anchor=deep.hit.parentElement;"
             + "L.push('深搜: 扫描文本节点 '+deep.scanned+' 个,命中'+(deep.partial?'「批准」':'「批准记录」'))}"
@@ -171,6 +207,7 @@ public final class ScrollProbe {
             + "pt(document.scrollingElement,'scrollEl')}"
             + "var joined=L.join('\\n');"
             + "while(joined.length>2900&&upCount>4){L.splice(upStart+4,1);upCount--;joined=L.join('\\n')}"
+            + "while(joined.length>2900&&upCount>2){L.splice(upStart+2,1);upCount--;joined=L.join('\\n')}"
             + "if(!anyHit)L.push('结论: 面板不在可达 DOM 内（未打开或跨源 iframe）');"
             + "return L.join('\\n');"
             + "}catch(e){return 'probe-error: '+((e&&e.message)||e)}})()";
