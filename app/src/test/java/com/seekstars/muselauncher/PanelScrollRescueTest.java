@@ -35,5 +35,25 @@ public class PanelScrollRescueTest {
         assertTrue(s.contains("noteScrollRescue"));
         assertTrue(s.contains("__museScrollRescueLog"));
         assertTrue(s.contains("touchAction"));
+        // v2 打标行追加 data-* 属性名清单（确认手势库用）
+        assertTrue(s.contains("dataAttrs"));
+        assertTrue(s.contains("data-attrs="));
+        assertTrue(s.contains("indexOf('data-')===0"));
+        // v2 手势守卫：捕获阶段注册、受保护手势判定、只挡传播不 preventDefault
+        assertTrue(s.contains("findRescueScroller"));
+        assertTrue(s.contains("addEventListener('touchstart'"));
+        assertTrue(s.contains("addEventListener('pointerdown'"));
+        assertTrue(s.contains("addEventListener('touchmove'"));
+        assertTrue(s.contains("addEventListener('pointermove'"));
+        assertTrue(s.contains("addEventListener('wheel'"));
+        assertTrue(s.contains("{capture:true,passive:false}"));
+        assertTrue(s.contains("stopPropagation()"));
+        assertTrue(s.contains("stopImmediatePropagation()"));
+        assertTrue(s.contains("changedTouches"));
+        assertTrue(s.contains("pointerId"));
+        assertTrue(s.contains("canScrollY"));
+        // 守卫拦截回传（节流文案）
+        assertTrue(s.contains("守卫已拦截手势（页面 JS 未收到 move）"));
+        assertTrue(s.contains("guardReports>=3"));
     }
 }
