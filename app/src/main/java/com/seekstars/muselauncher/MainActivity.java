@@ -309,6 +309,7 @@ public class MainActivity extends AppCompatActivity {
     private TextView diagWideViewportButton;
     private TextView diagEnvSpoofButton;
     private TextView diagFullSpoofButton;
+    private TextView diagTopDigButton;
     /**
      * 桌面模式探针（仅 DIAG）的运行时状态：开启期间被改设置的那个 WebView 与它
      * 的原设置快照（UA / 宽视口 / 概览模式）。全部只存内存、不持久化，App 重启
@@ -362,6 +363,12 @@ public class MainActivity extends AppCompatActivity {
     private boolean fullSpoofProbeOn;
     /** 已开启且正等目标 WebView 的 onPageFinished 触发自动扫描 */
     private boolean fullSpoofProbeScanArmed;
+    /**
+     * 深挖顶部探针（仅 DIAG）的运行时状态：一次性执行、无页面改动，只防
+     * 连点重复触发（JS 侧另有 __museTopDigRunning 标志双保险）。回调到达
+     * 或调用异常即清零。同样只存内存、不持久化。
+     */
+    private boolean topDigRunning;
     private String bannerDownloadToken;
     private boolean bannerShowsApkReady;
     private MediaDownloadHelper.SavedMedia lastSavedMedia;
@@ -534,6 +541,7 @@ public class MainActivity extends AppCompatActivity {
         if (BuildConfig.DIAG) setupDiagWideViewportButton();
         if (BuildConfig.DIAG) setupDiagEnvSpoofButton();
         if (BuildConfig.DIAG) setupDiagFullSpoofButton();
+        if (BuildConfig.DIAG) setupDiagTopDigButton();
         downloadBanner = findViewById(R.id.downloadBanner);
         downloadBadge = findViewById(R.id.downloadBadge);
         downloadBadgeIcon = findViewById(R.id.downloadBadgeIcon);
@@ -3567,6 +3575,80 @@ public class MainActivity extends AppCompatActivity {
             });
         } catch (Exception e) {
             DiagLog.log("StatusCard", "全伪装探针执行异常: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 诊断版专用：第七个浮动按钮「深挖顶部」，与前六钮同列再上移一档
+     * （底距 368dp），样式与「抓滚动」一致。一次性执行（非开关式）：点它即
+     * 对当前 WebView 跑一次 {@link TopDigProbe#SCRIPT}。仅 DIAG 创建，
+     * 正式版零变化。
+     */
+    private void setupDiagTopDigButton() {
+        if (!(mainContentArea instanceof FrameLayout)) return;
+        TextView btn = new TextView(this);
+        btn.setText(TopDigProbe.BUTTON_TEXT);
+        btn.setTextSize(12);
+        btn.setTextColor(Color.WHITE);
+        btn.setGravity(Gravity.CENTER);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xB3000000);
+        bg.setCornerRadius(dp(16));
+        btn.setBackground(bg);
+        btn.setPadding(dp(12), dp(7), dp(12), dp(7));
+        btn.setAlpha(0.85f);
+        btn.setElevation(dp(8));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.BOTTOM | Gravity.END;
+        lp.rightMargin = dp(16);
+        // 与「测全伪装」（底距 320dp）同列再上移一档：按钮高约 36dp + 12dp 间隔
+        lp.bottomMargin = dp(368);
+        ((FrameLayout) mainContentArea).addView(btn, lp);
+        diagTopDigButton = btn;
+        btn.setOnClickListener(v -> executeTopDigProbeDiag());
+    }
+
+    /**
+     * 诊断版专用：对当前账号 WebView 执行 TopDigProbe.SCRIPT，把旁聊页顶部
+     * 区域的活动胶囊/顶部带/头像候选/命中栈/隐藏嫌疑逐行写进 DiagLog
+     * （标签 TopDig）。本探针不重载、不改页面环境，前提是页面处于原生态：
+     * 任一伪装探针（桌面/宽视口/环境伪装/全伪装）开启中时结果会被污染，
+     * 直接跳过并打一行说明。解码复用 ScrollProbe，分行用 TopDigProbe 自带
+     * 的大上限版（顶部带清单远超 3000 字符）。
+     */
+    private void executeTopDigProbeDiag() {
+        if (desktopProbeOn || wideViewportProbeOn || envSpoofProbeOn || fullSpoofProbeOn) {
+            DiagLog.log("TopDig", "TopDig 跳过: 有探针开启中");
+            return;
+        }
+        WebView wv = currentWebView;
+        if (wv == null) {
+            DiagLog.log("TopDig", "无当前 WebView，探针未执行");
+            return;
+        }
+        if (topDigRunning) {
+            DiagLog.log("TopDig", "TopDig 跳过: 正在执行中");
+            return;
+        }
+        topDigRunning = true;
+        DiagLog.log("TopDig", "开始深挖当前页面顶部");
+        try {
+            wv.evaluateJavascript(TopDigProbe.SCRIPT, raw -> {
+                topDigRunning = false;
+                String text = ScrollProbe.decodeJsStringResult(raw);
+                if (text == null || text.isEmpty()) {
+                    DiagLog.log("TopDig", "探针无结果");
+                    return;
+                }
+                for (String line : TopDigProbe.splitForLog(text)) {
+                    DiagLog.log("TopDig", line);
+                }
+                DiagLog.log("TopDig", "抓取完成，去诊断页看日志");
+            });
+        } catch (Exception e) {
+            topDigRunning = false;
+            DiagLog.log("TopDig", "探针执行异常: " + e.getClass().getSimpleName());
         }
     }
 
