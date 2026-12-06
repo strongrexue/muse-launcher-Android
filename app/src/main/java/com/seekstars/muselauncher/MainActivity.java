@@ -304,6 +304,19 @@ public class MainActivity extends AppCompatActivity {
     /** 诊断版浮动探针按钮（仅 BuildConfig.DIAG 时创建，正式版恒为 null） */
     private TextView diagScrollProbeButton;
     private TextView diagStatusCardButton;
+    private TextView diagDesktopModeButton;
+    /**
+     * 桌面模式探针（仅 DIAG）的运行时状态：开启期间被改设置的那个 WebView 与它
+     * 的原设置快照（UA / 宽视口 / 概览模式）。全部只存内存、不持久化，App 重启
+     * 后 WebView 按 applyMuseWebSettings 的默认口径重建，探针状态自然清零。
+     */
+    private WebView desktopProbeWebView;
+    private String desktopProbeSavedUa;
+    private boolean desktopProbeSavedWideViewPort;
+    private boolean desktopProbeSavedOverviewMode;
+    private boolean desktopProbeOn;
+    /** 已开启且正等目标 WebView 的 onPageFinished 触发自动扫描 */
+    private boolean desktopProbeScanArmed;
     private String bannerDownloadToken;
     private boolean bannerShowsApkReady;
     private MediaDownloadHelper.SavedMedia lastSavedMedia;
@@ -472,6 +485,7 @@ public class MainActivity extends AppCompatActivity {
         fullscreenVideoContainer = findViewById(R.id.fullscreenVideoContainer);
         if (BuildConfig.DIAG) setupDiagScrollProbeButton();
         if (BuildConfig.DIAG) setupDiagStatusCardButton();
+        if (BuildConfig.DIAG) setupDiagDesktopModeButton();
         downloadBanner = findViewById(R.id.downloadBanner);
         downloadBadge = findViewById(R.id.downloadBadge);
         downloadBadgeIcon = findViewById(R.id.downloadBadgeIcon);
@@ -2209,6 +2223,7 @@ public class MainActivity extends AppCompatActivity {
                 }
                 view.evaluateJavascript(MediaDownloadHelper.buildRevokeObjectUrlGuardScript(), null);
                 view.evaluateJavascript(MediaDownloadHelper.buildBlobNameCaptureScript(), null);
+                if (BuildConfig.DIAG) maybeRunDesktopModeProbeScan(view);
                 if (a.id != store.getCurrentId()) return;
                 if (webErrored.get((int) a.id, false)) {
                     showErrorOverlay(null); // 错误页已渲染，保持遮罩等用户重试
@@ -2804,6 +2819,11 @@ public class MainActivity extends AppCompatActivity {
             DiagLog.log("StatusCard", "无当前 WebView，探针未执行");
             return;
         }
+        executeStatusCardProbeOn(wv);
+    }
+
+    /** 对指定 WebView 执行状态卡扫描（浮动按钮与桌面模式探针共用）。 */
+    private void executeStatusCardProbeOn(WebView wv) {
         DiagLog.log("StatusCard", "开始抓取当前页面状态卡信息");
         try {
             wv.evaluateJavascript(StatusCardProbe.SCRIPT, raw -> {
@@ -2850,6 +2870,138 @@ public class MainActivity extends AppCompatActivity {
         ((FrameLayout) mainContentArea).addView(btn, lp);
         diagStatusCardButton = btn;
         btn.setOnClickListener(v -> executeStatusCardProbeDiag());
+    }
+
+    /**
+     * 诊断版专用：第三个浮动按钮「测桌面渲染」，与「抓滚动」（底距 80dp）、
+     * 「抓状态卡」（底距 128dp）同列再上移一档（底距 176dp），样式一致。
+     * 开关式：点一次开启桌面模式探针，再点一次关闭并恢复。仅 DIAG 创建。
+     */
+    private void setupDiagDesktopModeButton() {
+        if (!(mainContentArea instanceof FrameLayout)) return;
+        TextView btn = new TextView(this);
+        btn.setText(DesktopModeProbe.BUTTON_TEXT);
+        btn.setTextSize(12);
+        btn.setTextColor(Color.WHITE);
+        btn.setGravity(Gravity.CENTER);
+        btn.setPadding(dp(12), dp(7), dp(12), dp(7));
+        btn.setAlpha(0.85f);
+        btn.setElevation(dp(8));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.BOTTOM | Gravity.END;
+        lp.rightMargin = dp(16);
+        // 与「抓状态卡」（底距 128dp）同列再上移一档：按钮高约 36dp + 12dp 间隔
+        lp.bottomMargin = dp(176);
+        ((FrameLayout) mainContentArea).addView(btn, lp);
+        diagDesktopModeButton = btn;
+        refreshDesktopModeButtonState();
+        btn.setOnClickListener(v -> toggleDesktopModeProbe());
+    }
+
+    /** 桌面模式探针按钮的开关态外观：开启时底色变蓝，关闭时与其它探针按钮同款黑。 */
+    private void refreshDesktopModeButtonState() {
+        if (diagDesktopModeButton == null) return;
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(desktopProbeOn ? 0xB31565C0 : 0xB3000000);
+        bg.setCornerRadius(dp(16));
+        diagDesktopModeButton.setBackground(bg);
+    }
+
+    /**
+     * 桌面模式探针开关。开启：保存当前账号 WebView 的现行设置（UA / 宽视口 /
+     * 概览模式），换上桌面 UA + 宽视口 + 概览模式后重载当前页；重载完成由
+     * onPageFinished 挂点触发延时自动扫描（见 maybeRunDesktopModeProbeScan）。
+     * 关闭：把保存的原设置写回同一个 WebView 并重载，见 stopDesktopModeProbe。
+     * 设置只作用于被武装的这一个 WebView，不动 applyMuseWebSettings 的默认
+     * 口径，其它账号新建的 WebView 不受影响；状态不持久化，重启即清零。
+     */
+    private void toggleDesktopModeProbe() {
+        if (desktopProbeOn) {
+            stopDesktopModeProbe();
+            return;
+        }
+        WebView wv = currentWebView;
+        if (wv == null) {
+            DiagLog.log("StatusCard", "无当前 WebView，桌面模式探针未开启");
+            return;
+        }
+        try {
+            WebSettings s = wv.getSettings();
+            desktopProbeSavedUa = s.getUserAgentString();
+            desktopProbeSavedWideViewPort = s.getUseWideViewPort();
+            desktopProbeSavedOverviewMode = s.getLoadWithOverviewMode();
+            s.setUserAgentString(DesktopModeProbe.DESKTOP_UA);
+            s.setUseWideViewPort(true);
+            s.setLoadWithOverviewMode(true);
+            desktopProbeWebView = wv;
+            desktopProbeOn = true;
+            desktopProbeScanArmed = true;
+            refreshDesktopModeButtonState();
+            DiagLog.log("StatusCard", "桌面模式探针 已开启（桌面 UA + 宽视口），重载页面，渲染后自动扫描");
+            wv.reload();
+        } catch (Exception e) {
+            desktopProbeOn = false;
+            desktopProbeScanArmed = false;
+            desktopProbeWebView = null;
+            refreshDesktopModeButtonState();
+            DiagLog.log("StatusCard", "桌面模式探针开启异常: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /** 关闭桌面模式探针：原设置写回被武装的 WebView 并重载，状态清零。 */
+    private void stopDesktopModeProbe() {
+        WebView wv = desktopProbeWebView;
+        desktopProbeOn = false;
+        desktopProbeScanArmed = false;
+        desktopProbeWebView = null;
+        refreshDesktopModeButtonState();
+        if (wv != null) {
+            try {
+                WebSettings s = wv.getSettings();
+                s.setUserAgentString(desktopProbeSavedUa);
+                s.setUseWideViewPort(desktopProbeSavedWideViewPort);
+                s.setLoadWithOverviewMode(desktopProbeSavedOverviewMode);
+                wv.reload();
+            } catch (Exception ignored) {
+                // WebView 可能已被 LRU 回收销毁，其设置随实例一起消失，无需恢复
+            }
+        }
+        DiagLog.log("StatusCard", DesktopModeProbe.OFF_LINE);
+    }
+
+    /**
+     * 桌面模式探针的自动扫描挂点：由各账号 WebViewClient 的 onPageFinished 调用
+     * （正式版 BuildConfig.DIAG=false，永不触发）。仅当完成的是被武装的那个
+     * WebView 且扫描待触发时，才延时 {@link DesktopModeProbe#SCAN_DELAY_MS}
+     * 毫秒（等 React 渲染）后执行扫描。
+     */
+    private void maybeRunDesktopModeProbeScan(WebView view) {
+        if (!desktopProbeOn || !desktopProbeScanArmed) return;
+        if (view != desktopProbeWebView) return;
+        desktopProbeScanArmed = false;
+        final WebView target = view;
+        mainHandler.postDelayed(() -> runDesktopModeProbeScan(target),
+                DesktopModeProbe.SCAN_DELAY_MS);
+    }
+
+    /**
+     * 延时到点后真正扫描：先回读页面所见 UA 与 innerWidth 打模式行，再对同一个
+     * WebView 执行状态卡扫描（结果同写 StatusCard 标签，紧跟在模式行之后）。
+     * 延时期间探针被关闭或目标已换则放弃。
+     */
+    private void runDesktopModeProbeScan(WebView wv) {
+        if (!desktopProbeOn || wv != desktopProbeWebView) return;
+        try {
+            wv.evaluateJavascript(DesktopModeProbe.MODE_SCRIPT, raw -> {
+                if (!desktopProbeOn || wv != desktopProbeWebView) return;
+                String text = ScrollProbe.decodeJsStringResult(raw);
+                DiagLog.log("StatusCard", DesktopModeProbe.formatModeLine(text));
+                executeStatusCardProbeOn(wv);
+            });
+        } catch (Exception e) {
+            DiagLog.log("StatusCard", "桌面模式探针执行异常: " + e.getClass().getSimpleName());
+        }
     }
 
     @Override
