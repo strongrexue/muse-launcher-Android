@@ -21,8 +21,11 @@ public class ProxyHelper {
 
     private static ProxyController controller;
     private static final Executor EXEC = Runnable::run;
-    /** 记录最近一次已下发给 ProxyController 的归一化值，避免 onResume 重复重置网络栈 */
+    /** 记录最近一次已下发给 ProxyController 的规则值，避免 onResume 重复重置网络栈 */
     private static String lastApplied;
+    /** 本地回环桥（仅当生效代理带凭据时存在）；上游变了要重建，切走/无代理时停掉 */
+    private static LocalProxyBridge bridge;
+    private static final Object BRIDGE_GATE = new Object();
 
     private ProxyHelper() {
     }
@@ -35,23 +38,56 @@ public class ProxyHelper {
         if (!supported()) return;
         String trimmed = proxy == null ? "" : proxy.trim();
         String target = trimmed.isEmpty() ? "" : normalize(trimmed);
-        if (target.equals(lastApplied)) return;
+        // 带凭据的代理不能直达 ProxyController（Chromium 不应答上游 407）：
+        // 改走本地回环桥，WebView 只连 127.0.0.1 的无认证桥端口，桥向上游带凭据建隧道。
+        // 无凭据代理与无代理维持原有直连/清除路径，一字不动。
+        String rule;
+        synchronized (BRIDGE_GATE) {
+            LocalProxyBridge.Upstream up = target.isEmpty()
+                    ? null : LocalProxyBridge.parseUpstream(target);
+            if (up != null && up.hasCredentials() && ensureBridgeLocked(up)) {
+                rule = "http://127.0.0.1:" + bridge.port();
+            } else {
+                stopBridgeLocked();
+                rule = target;
+            }
+        }
+        if (rule.equals(lastApplied)) return;
         try {
             if (controller == null) controller = ProxyController.getInstance();
-            if (target.isEmpty()) {
+            if (rule.isEmpty()) {
                 controller.clearProxyOverride(EXEC, () -> {
                 });
                 lastApplied = "";
                 return;
             }
             ProxyConfig config = new ProxyConfig.Builder()
-                    .addProxyRule(target)
+                    .addProxyRule(rule)
                     // PMO 维护补丁：去掉上游的 addDirect() 兜底——代理失败绝不直连，防多账号串 IP
                     .build();
             controller.setProxyOverride(config, EXEC, () -> {
             });
-            lastApplied = target;
+            lastApplied = rule;
         } catch (Exception ignored) {
+        }
+    }
+
+    /** 桥已在跑且上游没变则复用；变了先停旧桥再按新上游起。启动失败返回 false（调用方回退直连）。 */
+    private static boolean ensureBridgeLocked(LocalProxyBridge.Upstream up) {
+        if (bridge != null && bridge.isRunning() && up.equals(bridge.upstream())) {
+            return true;
+        }
+        stopBridgeLocked();
+        LocalProxyBridge fresh = new LocalProxyBridge(up);
+        if (!fresh.start()) return false;
+        bridge = fresh;
+        return true;
+    }
+
+    private static void stopBridgeLocked() {
+        if (bridge != null) {
+            bridge.stop();
+            bridge = null;
         }
     }
 
