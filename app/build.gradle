@@ -49,7 +49,7 @@ android {
         // 显示名由 src/diag 源集的 strings 覆盖为「Muse启动器·诊断」。
         diag {
             applicationIdSuffix ".debug"
-            versionNameSuffix "-debug10"
+            versionNameSuffix "-debug11"
             buildConfigField "boolean", "DIAG", "true"
             signingConfig System.getenv("ANDROID_KEYSTORE_PATH") ? signingConfigs.release : signingConfigs.debug
         }

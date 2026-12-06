@@ -303,6 +303,7 @@ public class MainActivity extends AppCompatActivity {
             });
     /** 诊断版浮动探针按钮（仅 BuildConfig.DIAG 时创建，正式版恒为 null） */
     private TextView diagScrollProbeButton;
+    private TextView diagStatusCardButton;
     private String bannerDownloadToken;
     private boolean bannerShowsApkReady;
     private MediaDownloadHelper.SavedMedia lastSavedMedia;
@@ -470,6 +471,7 @@ public class MainActivity extends AppCompatActivity {
         webLoadProgress = findViewById(R.id.webLoadProgress);
         fullscreenVideoContainer = findViewById(R.id.fullscreenVideoContainer);
         if (BuildConfig.DIAG) setupDiagScrollProbeButton();
+        if (BuildConfig.DIAG) setupDiagStatusCardButton();
         downloadBanner = findViewById(R.id.downloadBanner);
         downloadBadge = findViewById(R.id.downloadBadge);
         downloadBadgeIcon = findViewById(R.id.downloadBadgeIcon);
@@ -2788,6 +2790,66 @@ public class MainActivity extends AppCompatActivity {
         ((FrameLayout) mainContentArea).addView(btn, lp);
         diagScrollProbeButton = btn;
         btn.setOnClickListener(v -> executeScrollProbeDiag());
+    }
+
+    /**
+     * 诊断版专用：对当前账号 WebView 执行 StatusCardProbe.SCRIPT，把状态卡候选
+     * 的几何/计算样式与遮挡检查结果逐行写进 DiagLog（标签 StatusCard）。
+     * 结果回传走与 ScrollProbe 相同的 evaluateJavascript 返回值通道（解码/分行
+     * 复用 ScrollProbe 的工具方法），不另开桥。
+     */
+    private void executeStatusCardProbeDiag() {
+        WebView wv = currentWebView;
+        if (wv == null) {
+            DiagLog.log("StatusCard", "无当前 WebView，探针未执行");
+            return;
+        }
+        DiagLog.log("StatusCard", "开始抓取当前页面状态卡信息");
+        try {
+            wv.evaluateJavascript(StatusCardProbe.SCRIPT, raw -> {
+                String text = ScrollProbe.decodeJsStringResult(raw);
+                if (text == null || text.isEmpty()) {
+                    DiagLog.log("StatusCard", "探针无结果");
+                    return;
+                }
+                for (String line : ScrollProbe.splitForLog(text)) {
+                    DiagLog.log("StatusCard", line);
+                }
+                DiagLog.log("StatusCard", "抓取完成，去诊断页看日志");
+            });
+        } catch (Exception e) {
+            DiagLog.log("StatusCard", "探针执行异常: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 诊断版专用：在 WebView 区域右下方放第二个浮动按钮「抓状态卡」，与
+     * 「抓滚动」同列、位于其上方（底距 128dp，避开抓滚动的 80dp 与底部
+     * 输入框），样式与抓滚动一致。仅 DIAG 创建，正式版零变化。
+     */
+    private void setupDiagStatusCardButton() {
+        if (!(mainContentArea instanceof FrameLayout)) return;
+        TextView btn = new TextView(this);
+        btn.setText("抓状态卡");
+        btn.setTextSize(12);
+        btn.setTextColor(Color.WHITE);
+        btn.setGravity(Gravity.CENTER);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xB3000000);
+        bg.setCornerRadius(dp(16));
+        btn.setBackground(bg);
+        btn.setPadding(dp(12), dp(7), dp(12), dp(7));
+        btn.setAlpha(0.85f);
+        btn.setElevation(dp(8));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.BOTTOM | Gravity.END;
+        lp.rightMargin = dp(16);
+        // 与「抓滚动」（底距 80dp）同列上移一档：按钮高约 36dp + 12dp 间隔
+        lp.bottomMargin = dp(128);
+        ((FrameLayout) mainContentArea).addView(btn, lp);
+        diagStatusCardButton = btn;
+        btn.setOnClickListener(v -> executeStatusCardProbeDiag());
     }
 
     @Override
