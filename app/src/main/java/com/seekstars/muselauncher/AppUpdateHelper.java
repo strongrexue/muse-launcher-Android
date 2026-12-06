@@ -27,10 +27,9 @@ import java.util.Locale;
  */
 public final class AppUpdateHelper {
 
-    public static final String RELEASES_API_URL =
-            "https://api.github.com/repos/seekstars306/muse-launcher/releases/latest";
-    public static final String RELEASES_WEB_URL =
-            "https://github.com/seekstars306/muse-launcher/releases/latest";
+    // 更新源已切换到自维护仓库 wdw6733/muse-launcher（CI 构建后发布 Release），常量以 UpdateChecker 为准
+    public static final String RELEASES_API_URL = UpdateChecker.RELEASES_API_URL;
+    public static final String RELEASES_WEB_URL = UpdateChecker.RELEASES_WEB_URL;
     /** 自动静默检查更新的最小间隔（24 小时） */
     public static final long AUTO_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L;
 
@@ -76,42 +75,12 @@ public final class AppUpdateHelper {
     }
 
     /**
-     * 比较远端版本是否严格高于当前版本（支持如 1.3 vs 1.4、1.9 vs 1.10、1.3 vs 1.3.1、v1.4 vs 1.4）。
-     * 忽略 -beta/-rc 等后缀仅按数字主次修订段比较；非法输入返回 false。
+     * 比较远端版本是否严格高于当前版本。实现委托 {@link UpdateChecker}：
+     * 在数字段比较之外还比较 -pmoN 序号（本仓库版本形如 1.5.6-pmo1），
+     * 否则同数字段的连续构建（如 pmo1 → pmo2）会被误判为无更新。
      */
     public static boolean isNewerVersion(String remoteRaw, String currentRaw) {
-        int[] r = parseVersionParts(remoteRaw);
-        int[] c = parseVersionParts(currentRaw);
-        if (r == null || c == null) return false;
-        int len = Math.max(r.length, c.length);
-        for (int i = 0; i < len; i++) {
-            int rv = i < r.length ? r[i] : 0;
-            int cv = i < c.length ? c[i] : 0;
-            if (rv != cv) return rv > cv;
-        }
-        return false;
-    }
-
-    private static int[] parseVersionParts(String raw) {
-        String s = normalizeVersion(raw);
-        if (s.isEmpty()) return null;
-        int dash = s.indexOf('-');
-        if (dash >= 0) s = s.substring(0, dash);
-        int plus = s.indexOf('+');
-        if (plus >= 0) s = s.substring(0, plus);
-        if (s.isEmpty()) return null;
-        String[] segs = s.split("\\.");
-        int[] nums = new int[segs.length];
-        for (int i = 0; i < segs.length; i++) {
-            String seg = segs[i].trim();
-            if (seg.isEmpty() || !seg.matches("\\d+")) return null;
-            try {
-                nums[i] = Integer.parseInt(seg);
-            } catch (NumberFormatException e) {
-                return null;
-            }
-        }
-        return nums;
+        return UpdateChecker.isNewerVersion(remoteRaw, currentRaw);
     }
 
     /** 将 GitHub Release Markdown 正文精简整理为适合原生弹窗阅读的清晰纯文本 */
@@ -174,6 +143,8 @@ public final class AppUpdateHelper {
                     if (!lower.endsWith(".apk")) continue;
                     if (lower.contains("androidtest")) continue;
                     int score = 10;
+                    // CI 发布的固定资产名最高优先（本仓库 Release 只有这一个 APK）
+                    if (name.equals(UpdateChecker.APK_ASSET_NAME)) score += 100;
                     if (lower.contains("release")) score += 5;
                     if (lower.contains("debug")) score -= 6;
                     if (score > bestScore) {

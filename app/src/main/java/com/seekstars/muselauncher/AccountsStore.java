@@ -37,6 +37,7 @@ public class AccountsStore {
     private static final String KEY_SYNC_TOMBSTONES = "nas_sync_tombstones";
     private static final String KEY_SYNC_CK_HASHES = "nas_sync_ck_hashes";
     private static final String KEY_SYNC_STAMPED = "nas_sync_stamped";
+    private static final String KEY_SYNC_ORDER_UPDATED_AT = "nas_sync_order_updated_at";
     /** 同步基地址默认值：家里局域网 NAS 优先，其次 NetBird 地址（与 Windows 端一致） */
     public static final String DEFAULT_SYNC_BASES =
             "http://192.168.124.251:39281,http://10.99.59.196:39281";
@@ -202,6 +203,43 @@ public class AccountsStore {
         if (a == null) return false;
         a.name = name;
         a.updatedAt = System.currentTimeMillis();
+        return save();
+    }
+
+    /** 拖动排序：把账号从 fromIndex 移到 toIndex 并持久化（列表顺序即存储顺序） */
+    public synchronized boolean move(int fromIndex, int toIndex) {
+        if (fromIndex == toIndex
+                || fromIndex < 0 || fromIndex >= accounts.size()
+                || toIndex < 0 || toIndex >= accounts.size()) {
+            return false;
+        }
+        Account a = accounts.remove(fromIndex);
+        accounts.add(toIndex, a);
+        return save();
+    }
+
+    /**
+     * 同步层按协议顺序重排：orderedSyncIds 里命中的账号按该次序在前，
+     * 未提及的按原相对顺序追加尾部，未知 id 忽略。顺序有变才写盘，返回是否有变化。
+     */
+    public synchronized boolean reorderBySyncIds(List<String> orderedSyncIds) {
+        if (orderedSyncIds == null || orderedSyncIds.isEmpty()) return false;
+        Map<String, Account> bySyncId = new HashMap<>();
+        for (Account a : accounts) {
+            String sid = a.syncId != null && !a.syncId.isEmpty() ? a.syncId : "acc-" + a.id;
+            bySyncId.put(sid, a);
+        }
+        List<Account> reordered = new ArrayList<>(accounts.size());
+        for (String sid : orderedSyncIds) {
+            Account a = bySyncId.remove(sid);
+            if (a != null) reordered.add(a);
+        }
+        for (Account a : accounts) {
+            if (bySyncId.containsValue(a)) reordered.add(a);
+        }
+        if (reordered.equals(accounts)) return false;
+        accounts.clear();
+        accounts.addAll(reordered);
         return save();
     }
 
@@ -384,6 +422,15 @@ public class AccountsStore {
 
     public synchronized void setSyncCkHashes(String json) {
         prefs.putString(KEY_SYNC_CK_HASHES, json == null ? "" : json);
+    }
+
+    /** 本地账号顺序最后一次变更时间（ms，拖动排序时盖）；0 = 从未排过序、不向对端提供顺序 */
+    public synchronized long getSyncOrderUpdatedAt() {
+        return prefs.getLong(KEY_SYNC_ORDER_UPDATED_AT, 0L);
+    }
+
+    public synchronized void setSyncOrderUpdatedAt(long timestampMs) {
+        prefs.putLong(KEY_SYNC_ORDER_UPDATED_AT, Math.max(0L, timestampMs));
     }
 
     /** 是否已做过「首次启用同步」的本地时间戳盖章（避免老账号被远端空值覆盖） */

@@ -141,11 +141,18 @@ final class SyncAccount {
 
     // ---------- 整份同步文档 ----------
 
-    /** 同步文件明文文档：{version, deviceId, updatedAt, accounts[]} */
+    /**
+     * 同步文件明文文档：{version, deviceId, updatedAt, accounts[]}，
+     * 可选 accountOrder（syncId 数组）+ orderUpdatedAt（ms）描述账号列表顺序，
+     * 仅在某端真正提供顺序时才写出（旧端解析时天然忽略未知字段）。
+     */
     static final class Doc {
         String deviceId = "";
         long updatedAt;
         final List<SyncAccount> accounts = new ArrayList<>();
+        /** 账号顺序（syncId 列表）；null = 本文档未提供顺序 */
+        List<String> accountOrder;
+        long orderUpdatedAt;
     }
 
     static String docToJson(Doc doc) throws Exception {
@@ -156,6 +163,12 @@ final class SyncAccount {
         JSONArray arr = new JSONArray();
         for (SyncAccount a : doc.accounts) arr.put(a.toJson());
         root.put("accounts", arr);
+        if (doc.accountOrder != null) {
+            JSONArray order = new JSONArray();
+            for (String id : doc.accountOrder) order.put(id);
+            root.put("accountOrder", order);
+            root.put("orderUpdatedAt", doc.orderUpdatedAt);
+        }
         return root.toString();
     }
 
@@ -178,6 +191,17 @@ final class SyncAccount {
                 SyncAccount a = fromJson(arr.optJSONObject(i));
                 if (a != null) doc.accounts.add(a);
             }
+        }
+        // 可选顺序字段：缺失/类型不对 = 未提供（accountOrder 保持 null），不影响其余解析
+        JSONArray order = root.optJSONArray("accountOrder");
+        if (order != null) {
+            List<String> ids = new ArrayList<>();
+            for (int i = 0; i < order.length(); i++) {
+                String id = order.optString(i, "");
+                if (!id.isEmpty()) ids.add(id);
+            }
+            doc.accountOrder = ids;
+            doc.orderUpdatedAt = root.optLong("orderUpdatedAt", 0L);
         }
         return doc;
     }

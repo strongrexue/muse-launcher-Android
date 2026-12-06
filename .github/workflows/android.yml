@@ -4,6 +4,8 @@ on:
     branches: [main]
     paths: ['app/**', 'build.gradle', 'settings.gradle', 'gradle/**', 'gradle.properties', 'gradlew', '.github/workflows/android.yml']
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -21,3 +23,19 @@ jobs:
         with:
           name: muse-launcher-android
           path: app/build/outputs/apk/release/*.apk
+      # 构建成功后把 APK 发布为 GitHub Release（tag = v + versionName），
+      # App 内检查更新走 /releases/latest 发现新版并引导安装，不再手动下包。
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(grep -oP 'versionName\s+"\K[^"]+' app/build.gradle)
+          TAG="v$VERSION"
+          APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          cp "$APK_SRC" muse-launcher-android.apk
+          NOTES="Muse Launcher Android $TAG"$'\n\n'"$(git log -1 --pretty=%s)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" muse-launcher-android.apk --clobber
+          else
+            gh release create "$TAG" muse-launcher-android.apk --title "$TAG" --notes "$NOTES"
+          fi

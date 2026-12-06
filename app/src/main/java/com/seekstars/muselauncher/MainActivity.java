@@ -40,6 +40,7 @@ import android.util.Base64;
 import android.util.Log;
 import android.util.SparseArray;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
 import android.view.View;
@@ -280,6 +281,15 @@ public class MainActivity extends AppCompatActivity {
 
     private long editId = -1;
     private long confirmDelId = -1;
+
+    // 账号列表拖动排序状态（长按行开始拖动；拖动期间禁止列表重渲染打断）
+    private boolean draggingAccount;
+    private View dragRow;
+    private int dragStartIndex = -1;
+    private int dragTargetIndex = -1;
+    private float dragStartRawY;
+    private float dragLastRawY;
+    private int dragSlotHeight;
     private EditText renameInput;
     private long splashShownAt;
     private final Runnable hideSplashRunnable = this::hideSplash;
@@ -1261,7 +1271,8 @@ public class MainActivity extends AppCompatActivity {
 
         @Override
         public void dataChanged() {
-            renderAccounts();
+            // 拖动排序/重命名/删除确认进行中时不重建列表（拖完/操作完会自行刷新），避免打断交互
+            renderAccountsIfIdle();
             refreshLogged(true);
             refreshBackgroundLayer();
         }
@@ -4037,6 +4048,13 @@ public class MainActivity extends AppCompatActivity {
 
     private void renderAccounts() {
         if (railAvatars == null || accountList == null) return;
+        // 列表整体重建会让正在拖动的行脱离层级：直接作废拖动态，避免状态悬挂
+        if (draggingAccount) {
+            draggingAccount = false;
+            dragRow = null;
+            dragStartIndex = -1;
+            dragTargetIndex = -1;
+        }
         Context tc = themedContext();
         railAvatars.removeAllViews();
         accountList.removeAllViews();
@@ -4114,9 +4132,9 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** 检测结果变化后刷新账号列表；用户正在重命名/删除确认时不打断（与登录态探测同一口径） */
+    /** 检测结果变化后刷新账号列表；用户正在重命名/删除确认/拖动排序时不打断（与登录态探测同一口径） */
     private void renderAccountsIfIdle() {
-        if (editId == -1 && confirmDelId == -1) renderAccounts();
+        if (editId == -1 && confirmDelId == -1 && !draggingAccount) renderAccounts();
     }
 
     /** 抽屉行上的待确认 pill 徽标（点击打开浮层，不触发整行切号） */
@@ -4742,8 +4760,143 @@ public class MainActivity extends AppCompatActivity {
                     renderAccounts();
                 }));
 
+        attachAccountDrag(row, a);
         row.setOnClickListener(v -> switchTo(a.id, true));
         return row;
+    }
+
+    // ---------- 账号列表拖动排序（长按拖动，轻量实现，不引入 RecyclerView） ----------
+
+    /**
+     * 给常规态账号行挂拖动排序手势：触摸监听只记录按下位置、未进入拖动态一律放行
+     * （不影响整行点击与行内按钮）；长按进入拖动态后 MOVE/UP 由拖动逻辑接管。
+     * 搜索过滤中禁用拖动（子集重排语义不明确），重命名/删除确认态的行本身不挂此手势。
+     */
+    private void attachAccountDrag(final View row, final Account a) {
+        row.setOnTouchListener((v, ev) -> {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    dragLastRawY = ev.getRawY();
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (draggingAccount && dragRow == v) {
+                        onAccountDragMove(ev.getRawY());
+                        return true;
+                    }
+                    break;
+                case MotionEvent.ACTION_UP:
+                    if (draggingAccount && dragRow == v) {
+                        finishAccountDrag(true);
+                        return true; // 吞掉这次抬手，避免在落点处误触发切号点击
+                    }
+                    break;
+                case MotionEvent.ACTION_CANCEL:
+                    if (draggingAccount && dragRow == v) {
+                        finishAccountDrag(false);
+                        return true;
+                    }
+                    break;
+                default:
+                    break;
+            }
+            return false;
+        });
+        row.setOnLongClickListener(v -> {
+            if (draggingAccount || editId != -1 || confirmDelId != -1) return false;
+            if (!query().isEmpty()) return false;
+            if (store == null || store.all().size() < 2) return false;
+            beginAccountDrag(row);
+            return true;
+        });
+    }
+
+    private void beginAccountDrag(View row) {
+        int index = accountList != null ? accountList.indexOfChild(row) : -1;
+        if (index < 0) return;
+        draggingAccount = true;
+        dragRow = row;
+        dragStartIndex = index;
+        dragTargetIndex = index;
+        dragStartRawY = dragLastRawY;
+        ViewGroup.LayoutParams lp = row.getLayoutParams();
+        int bottomMargin = lp instanceof ViewGroup.MarginLayoutParams
+                ? ((ViewGroup.MarginLayoutParams) lp).bottomMargin : 0;
+        dragSlotHeight = row.getHeight() + bottomMargin;
+        // 拖动态视觉反馈：半透明 + 抬升阴影 + 激活态背景，明确区别于静止行
+        row.setAlpha(0.85f);
+        row.setElevation(dp(8));
+        row.setBackground(ContextCompat.getDrawable(themedContext(), R.drawable.bg_row_active));
+        // 拖动期间不让外层 ScrollView 抢手势
+        if (accountList.getParent() != null) {
+            accountList.getParent().requestDisallowInterceptTouchEvent(true);
+        }
+        row.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+    }
+
+    private void onAccountDragMove(float rawY) {
+        if (dragRow == null || accountList == null) return;
+        float dy = rawY - dragStartRawY;
+        int rowHeight = dragRow.getHeight();
+        int top = dragRow.getTop();
+        // 钳制在列表范围内，避免把行拖出可视区丢失
+        dy = Math.max(-top, Math.min(dy, accountList.getHeight() - top - rowHeight));
+        dragRow.setTranslationY(dy);
+        float center = top + rowHeight / 2f + dy;
+        int count = accountList.getChildCount();
+        int target = dragStartIndex;
+        for (int i = 0; i < count; i++) {
+            if (i == dragStartIndex) continue;
+            View sib = accountList.getChildAt(i);
+            float sibCenter = sib.getTop() + sib.getHeight() / 2f;
+            if (i < dragStartIndex && center < sibCenter) {
+                target = Math.min(target, i);
+            } else if (i > dragStartIndex && center > sibCenter) {
+                target = Math.max(target, i);
+            }
+        }
+        if (target != dragTargetIndex) {
+            dragTargetIndex = target;
+            updateDragSiblingOffsets();
+        }
+    }
+
+    /** 兄弟行让位动画：落在 [落点, 起点] 区间内的行平移一个槽位，空出的位置即落点指示 */
+    private void updateDragSiblingOffsets() {
+        int count = accountList.getChildCount();
+        for (int i = 0; i < count; i++) {
+            if (i == dragStartIndex) continue;
+            View sib = accountList.getChildAt(i);
+            float offset = 0f;
+            if (dragTargetIndex < dragStartIndex && i >= dragTargetIndex && i < dragStartIndex) {
+                offset = dragSlotHeight;
+            } else if (dragTargetIndex > dragStartIndex && i <= dragTargetIndex && i > dragStartIndex) {
+                offset = -dragSlotHeight;
+            }
+            if (sib.getTranslationY() != offset) {
+                sib.animate().translationY(offset).setDuration(160).start();
+            }
+        }
+    }
+
+    private void finishAccountDrag(boolean commit) {
+        int from = dragStartIndex;
+        int to = dragTargetIndex;
+        draggingAccount = false;
+        dragRow = null;
+        dragStartIndex = -1;
+        dragTargetIndex = -1;
+        if (accountList != null && accountList.getParent() != null) {
+            accountList.getParent().requestDisallowInterceptTouchEvent(false);
+        }
+        // 无搜索过滤时行序号与存储序号一一对应（拖动只在无过滤时启用）
+        boolean moved = commit && store != null && from >= 0 && to >= 0 && from != to
+                && store.move(from, to);
+        if (moved) {
+            // 顺序变了：盖顺序时间戳，随防抖同步把 accountOrder 传播到对端
+            store.setSyncOrderUpdatedAt(System.currentTimeMillis());
+        }
+        renderAccounts();
+        if (moved) NasSync.requestDelayed(syncHost);
     }
 
     /**

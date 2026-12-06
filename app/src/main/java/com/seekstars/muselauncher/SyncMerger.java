@@ -112,6 +112,67 @@ final class SyncMerger {
         return result;
     }
 
+    // ---------- 账号顺序合并（文档级，与账号字段合并相互独立） ----------
+
+    static final class OrderResult {
+        /** 胜出的顺序（syncId 列表）；null = 两边都未提供顺序，本地顺序保持不动 */
+        final List<String> winnerOrder;
+        /** 合并后的顺序时间戳（两边较大值） */
+        final long orderUpdatedAt;
+        /** 合并出的（顺序, 时间戳）与远端文档不一致、需要回写 */
+        final boolean docChanged;
+
+        OrderResult(List<String> winnerOrder, long orderUpdatedAt, boolean docChanged) {
+            this.winnerOrder = winnerOrder;
+            this.orderUpdatedAt = orderUpdatedAt;
+            this.docChanged = docChanged;
+        }
+    }
+
+    /**
+     * 顺序合并：orderUpdatedAt 大的一方的 accountOrder 胜出（相等取本地，避免来回翻动）；
+     * 某方 order 为 null 表示未提供顺序（旧文档/从未排过序），不参与竞争。
+     */
+    static OrderResult mergeOrder(List<String> localOrder, long localOrderUpdatedAt,
+                                  List<String> remoteOrder, long remoteOrderUpdatedAt) {
+        long mergedTs = Math.max(localOrderUpdatedAt, remoteOrderUpdatedAt);
+        List<String> winner;
+        if (remoteOrder != null && (localOrder == null
+                || remoteOrderUpdatedAt > localOrderUpdatedAt)) {
+            winner = remoteOrder;
+        } else {
+            winner = localOrder; // 本地更新、平局、或远端未提供时都取本地（含 null）
+        }
+        boolean docChanged = mergedTs != remoteOrderUpdatedAt
+                || (winner == null) != (remoteOrder == null)
+                || (winner != null && !winner.equals(remoteOrder));
+        return new OrderResult(
+                winner != null ? new ArrayList<>(winner) : null, mergedTs, docChanged);
+    }
+
+    /**
+     * 把期望顺序应用到当前顺序上：期望里出现且当前存在的 id 按期望次序在前，
+     * 当前有而期望未提及的 id 按原相对顺序追加到尾部；期望里当前不存在的 id
+     * （已删除/未导入）忽略。desired 为 null 时原样返回当前顺序的拷贝。
+     */
+    static List<String> applyOrder(List<String> currentOrder, List<String> desiredOrder) {
+        List<String> out = new ArrayList<>();
+        if (currentOrder == null) return out;
+        if (desiredOrder == null) {
+            out.addAll(currentOrder);
+            return out;
+        }
+        Set<String> existing = new LinkedHashSet<>(currentOrder);
+        Set<String> placed = new LinkedHashSet<>();
+        for (String id : desiredOrder) {
+            if (id != null && existing.contains(id) && placed.add(id)) out.add(id);
+        }
+        for (String id : currentOrder) {
+            if (placed.add(id)) out.add(id);
+        }
+        return out;
+    }
+
     private static Map<String, SyncAccount> index(List<SyncAccount> list) {
         Map<String, SyncAccount> map = new LinkedHashMap<>();
         if (list != null) {

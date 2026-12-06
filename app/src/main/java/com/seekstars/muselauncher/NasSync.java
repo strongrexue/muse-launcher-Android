@@ -183,11 +183,21 @@ final class NasSync {
         final List<SyncAccount> tombstones = SyncAccount.listFromJson(store.getSyncTombstones());
         final List<String> bases = parseBases(store);
         final String deviceId = deviceId(store);
+        // 本地顺序快照：只有真正拖动排过序（orderUpdatedAt > 0）才算「提供顺序」参与竞争
+        final long localOrderTs = store.getSyncOrderUpdatedAt();
+        final List<String> localOrder;
+        if (localOrderTs > 0) {
+            List<String> ids = new ArrayList<>();
+            for (Account a : store.all()) ids.add(syncIdFor(a));
+            localOrder = ids;
+        } else {
+            localOrder = null;
+        }
 
         new Thread(() -> {
             try {
                 SyncOutcome outcome = doSync(ctx, store, password, bases, deviceId,
-                        snaps, tombstones, liveCk);
+                        snaps, tombstones, liveCk, localOrder, localOrderTs);
                 MAIN.post(() -> {
                     IN_FLIGHT.set(false);
                     applyResult(host, outcome);
@@ -215,13 +225,17 @@ final class NasSync {
         List<SyncAccount> merged;
         Map<String, byte[]> downloadedBg;
         Set<String> importCkIds;
+        /** 胜出的账号顺序（syncId 列表）；null = 两边都未提供，本地顺序不动 */
+        List<String> winnerOrder;
+        long orderUpdatedAt;
     }
 
     /** 后台线程：补全快照（背景指纹/CK 新鲜度）→ 拉远端 → 合并 → 传背景 → 回写文档 → 下载背景 */
     private static SyncOutcome doSync(Context ctx, AccountsStore store, String password,
                                       List<String> bases, String deviceId,
                                       List<LocalSnap> snaps, List<SyncAccount> tombstones,
-                                      Map<Long, String> liveCk) throws Exception {
+                                      Map<Long, String> liveCk,
+                                      List<String> localOrder, long localOrderTs) throws Exception {
         long now = System.currentTimeMillis();
         Map<String, byte[]> localBgBytes = new HashMap<>();
         JSONObject ckHashes = parseJsonObject(store.getSyncCkHashes());
@@ -259,6 +273,7 @@ final class NasSync {
 
         SyncHttpClient.Session session = SyncHttpClient.openSession(bases, password);
         List<SyncAccount> remote = new ArrayList<>();
+        SyncAccount.Doc remoteDoc = null;
         if (session.docBytes != null) {
             byte[] plain;
             try {
@@ -266,7 +281,7 @@ final class NasSync {
             } catch (Exception e) {
                 throw new SyncFailure(ctx.getString(R.string.err_sync_bad_file));
             }
-            SyncAccount.Doc remoteDoc = SyncAccount.docFromJson(
+            remoteDoc = SyncAccount.docFromJson(
                     new String(plain, StandardCharsets.UTF_8));
             if (remoteDoc == null) {
                 throw new SyncFailure(ctx.getString(R.string.err_sync_bad_file));
@@ -275,6 +290,11 @@ final class NasSync {
         }
 
         SyncMerger.Result merged = SyncMerger.merge(local, remote);
+        // 顺序独立合并：远端文档没有顺序字段时按未提供处理（不改本地顺序）
+        SyncMerger.OrderResult orderResult = SyncMerger.mergeOrder(
+                localOrder, localOrderTs,
+                remoteDoc != null ? remoteDoc.accountOrder : null,
+                remoteDoc != null ? remoteDoc.orderUpdatedAt : 0L);
 
         for (String id : merged.uploadBgIds) {
             byte[] bytes = localBgBytes.get(id);
@@ -282,11 +302,13 @@ final class NasSync {
                 SyncHttpClient.put(session.base, SyncHttpClient.bgPath(id), bytes, password);
             }
         }
-        if (merged.docChanged) {
+        if (merged.docChanged || orderResult.docChanged) {
             SyncAccount.Doc out = new SyncAccount.Doc();
             out.deviceId = deviceId;
             out.updatedAt = now;
             out.accounts.addAll(merged.merged);
+            out.accountOrder = orderResult.winnerOrder;
+            out.orderUpdatedAt = orderResult.orderUpdatedAt;
             byte[] encrypted = SyncCrypto.encrypt(password,
                     SyncAccount.docToJson(out).getBytes(StandardCharsets.UTF_8));
             SyncHttpClient.put(session.base, SyncHttpClient.DOC_PATH, encrypted, password);
@@ -305,6 +327,8 @@ final class NasSync {
         outcome.merged = merged.merged;
         outcome.downloadedBg = downloadedBg;
         outcome.importCkIds = merged.importCkIds;
+        outcome.winnerOrder = orderResult.winnerOrder;
+        outcome.orderUpdatedAt = orderResult.orderUpdatedAt;
         return outcome;
     }
 
@@ -357,6 +381,19 @@ final class NasSync {
         try {
             store.setSyncTombstones(SyncAccount.listToJson(tombstones));
         } catch (Exception ignored) {
+        }
+        // 顺序应用：胜出顺序落到本地列表——顺序里没有的账号按原相对顺序追加尾部，
+        // 已删除/不存在的 id 忽略（applyOrder 语义）；本地时间戳跟随合并结果推进
+        if (outcome.winnerOrder != null) {
+            List<String> currentOrder = new ArrayList<>();
+            for (Account a : store.all()) currentOrder.add(syncIdFor(a));
+            List<String> applied = SyncMerger.applyOrder(currentOrder, outcome.winnerOrder);
+            if (!applied.equals(currentOrder)) {
+                store.reorderBySyncIds(applied);
+            }
+        }
+        if (outcome.orderUpdatedAt > store.getSyncOrderUpdatedAt()) {
+            store.setSyncOrderUpdatedAt(outcome.orderUpdatedAt);
         }
         // CK 指纹跟随合并结果（只存指纹不存明文），供下一轮判断本地登录态是否变化
         JSONObject hashes = new JSONObject();

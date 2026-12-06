@@ -375,4 +375,98 @@ public class NasSyncTest {
         assertEquals(0, back.get(0).ckUpdatedAt);
         assertEquals(0, back.get(0).bgUpdatedAt);
     }
+
+    // ---------- 账号顺序合并 ----------
+
+    @Test
+    public void mergeOrder_newerSideWins() {
+        // 远端顺序更新 → 远端胜出，合并结果与远端一致、不需要回写
+        SyncMerger.OrderResult res = SyncMerger.mergeOrder(
+                List.of("a", "b", "c"), 100,
+                List.of("c", "b", "a"), 200);
+        assertEquals(List.of("c", "b", "a"), res.winnerOrder);
+        assertEquals(200, res.orderUpdatedAt);
+        assertFalse(res.docChanged);
+
+        // 本地顺序更新 → 本地胜出，需要回写把本地顺序推上去
+        SyncMerger.OrderResult res2 = SyncMerger.mergeOrder(
+                List.of("c", "b", "a"), 300,
+                List.of("a", "b", "c"), 200);
+        assertEquals(List.of("c", "b", "a"), res2.winnerOrder);
+        assertEquals(300, res2.orderUpdatedAt);
+        assertTrue(res2.docChanged);
+
+        // 平局取本地（防两端来回翻动）
+        SyncMerger.OrderResult res3 = SyncMerger.mergeOrder(
+                List.of("b", "a"), 100,
+                List.of("a", "b"), 100);
+        assertEquals(List.of("b", "a"), res3.winnerOrder);
+        assertTrue(res3.docChanged);
+    }
+
+    @Test
+    public void mergeOrder_notProvidedStaysUntouched() {
+        // 两边都没提供顺序（旧文档/从未排序）：winner 为 null，本地顺序不动，也不回写
+        SyncMerger.OrderResult res = SyncMerger.mergeOrder(null, 0, null, 0);
+        assertEquals(null, res.winnerOrder);
+        assertEquals(0, res.orderUpdatedAt);
+        assertFalse(res.docChanged);
+
+        // 只有远端提供（本机从未排过序）：远端胜出，不需要回写
+        SyncMerger.OrderResult res2 = SyncMerger.mergeOrder(
+                null, 0,
+                List.of("b", "a"), 50);
+        assertEquals(List.of("b", "a"), res2.winnerOrder);
+        assertFalse(res2.docChanged);
+
+        // 只有本地提供：本地胜出且需要回写（把顺序首次推上文档）
+        SyncMerger.OrderResult res3 = SyncMerger.mergeOrder(
+                List.of("b", "a"), 50,
+                null, 0);
+        assertEquals(List.of("b", "a"), res3.winnerOrder);
+        assertTrue(res3.docChanged);
+    }
+
+    @Test
+    public void applyOrder_appendsMissingAndIgnoresDeleted() {
+        // 期望顺序只提了 c、a：b 未提及按原相对顺序追加尾部
+        assertEquals(List.of("c", "a", "b"),
+                SyncMerger.applyOrder(List.of("a", "b", "c"), List.of("c", "a")));
+        // 期望里的 x 已删除/不存在 → 忽略；当前为空的相对顺序保持
+        assertEquals(List.of("b", "a"),
+                SyncMerger.applyOrder(List.of("a", "b"), List.of("x", "b", "a")));
+        // 期望为 null（未提供）→ 原样返回
+        assertEquals(List.of("a", "b"),
+                SyncMerger.applyOrder(List.of("a", "b"), null));
+        // 期望为空列表 → 原样返回
+        assertEquals(List.of("a", "b"),
+                SyncMerger.applyOrder(List.of("a", "b"), List.of()));
+    }
+
+    @Test
+    public void doc_orderFieldsRoundTrip() throws Exception {
+        SyncAccount.Doc doc = new SyncAccount.Doc();
+        doc.deviceId = "dev-1";
+        doc.updatedAt = 42;
+        doc.accounts.add(rec("a"));
+        doc.accountOrder = List.of("b", "a");
+        doc.orderUpdatedAt = 777;
+        String json = SyncAccount.docToJson(doc);
+        assertTrue(json.contains("\"accountOrder\""));
+        SyncAccount.Doc back = SyncAccount.docFromJson(json);
+        assertNotNull(back);
+        assertEquals(List.of("b", "a"), back.accountOrder);
+        assertEquals(777, back.orderUpdatedAt);
+
+        // 未提供顺序的文档不写出这两个字段，解析回来也是未提供
+        SyncAccount.Doc plain = new SyncAccount.Doc();
+        plain.deviceId = "dev-1";
+        plain.accounts.add(rec("a"));
+        String plainJson = SyncAccount.docToJson(plain);
+        assertFalse(plainJson.contains("accountOrder"));
+        SyncAccount.Doc plainBack = SyncAccount.docFromJson(plainJson);
+        assertNotNull(plainBack);
+        assertEquals(null, plainBack.accountOrder);
+        assertEquals(0, plainBack.orderUpdatedAt);
+    }
 }
