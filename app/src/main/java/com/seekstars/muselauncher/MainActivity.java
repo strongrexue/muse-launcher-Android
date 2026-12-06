@@ -2203,6 +2203,7 @@ public class MainActivity extends AppCompatActivity {
                     if (a.hasBackground) {
                         view.evaluateJavascript(BackgroundHelper.buildApplyScript(), null);
                     }
+                    view.evaluateJavascript(PanelScrollRescue.buildRescueScript(), null);
                 }
                 view.evaluateJavascript(MediaDownloadHelper.buildRevokeObjectUrlGuardScript(), null);
                 view.evaluateJavascript(MediaDownloadHelper.buildBlobNameCaptureScript(), null);
@@ -3403,6 +3404,14 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void noteSuggestedName(String url, String name) {
             noteBlobSuggestedName(url, name);
+        }
+
+        /** 面板滚动救援脚本回传：每次新打标一行（仅 DIAG 写 DiagLog，正式版静默） */
+        @JavascriptInterface
+        public void noteScrollRescue(String info) {
+            if (BuildConfig.DIAG) {
+                DiagLog.log("ScrollRescue", info == null ? "" : info);
+            }
         }
 
         @JavascriptInterface
