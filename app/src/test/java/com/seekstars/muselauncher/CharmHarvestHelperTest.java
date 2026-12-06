@@ -135,7 +135,7 @@ public class CharmHarvestHelperTest {
         assertTrue(s.contains("function walkAll(root, out)"));
         assertTrue(s.contains("n.shadowRoot && n.shadowRoot.children"));
         assertTrue(s.contains("cls(all[i]).indexOf('status-avatar') >= 0"));
-        // 找不到先不报错（没有 step1 的失败回传），继续 step2 开抽屉
+        // 找不到先不报错（没有 step1 的失败回传），继续 step2 测绘
         assertTrue(!s.contains("report(1, false"));
         // 对卡本体依次派发真实点击序列（bubbles/cancelable、坐标取中心），再 el.click() 兜底
         assertTrue(s.contains("['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']"));
@@ -154,39 +154,54 @@ public class CharmHarvestHelperTest {
     }
 
     @Test
-    public void inPageCardTapScript_step2FindsDrawerButton() {
+    public void inPageCardTapScript_step2SurveysTopAndBottomBarsOnly() {
         String s = CharmHarvestHelper.buildInPageCardTapScript();
-        // 语义命中：aria-label/文本含「打开聊天」/「旁聊」/open chat/menu（转小写后比对）
-        assertTrue(s.contains("hay.indexOf('打开聊天') >= 0"));
-        assertTrue(s.contains("hay.indexOf('旁聊') >= 0"));
-        assertTrue(s.contains("hay.indexOf('open chat') >= 0"));
-        assertTrue(s.contains("hay.indexOf('menu') >= 0"));
-        assertTrue(s.contains(".toLowerCase()"));
-        // 位置兜底：左上区域（left<70、top<70）且内含 img/svg 的 button/[role=button]
-        assertTrue(s.contains("r.left < 70 && r.top < 70"));
-        assertTrue(s.contains("hasMedia(b)"));
-        assertTrue(s.contains("e.tagName === 'BUTTON'"));
-        // 找到报 brief+rect；找不到报 no-drawer-btn 且 step3 skipped 后结束
-        assertTrue(s.contains("report(2, true, briefRect(drawerBtn))"));
-        assertTrue(s.contains("report(2, false, 'no-drawer-btn')"));
+        // 可点击集合：A / BUTTON / [role=button] / [role=tab]
+        assertTrue(s.contains("function isSurveyClickable(e)"));
+        assertTrue(s.contains("e.tagName === 'A' || e.tagName === 'BUTTON'"));
+        assertTrue(s.contains("role === 'button' || role === 'tab'"));
+        // 两区口径：顶部栏 top<64 且高≤72（且与视口相交）；底部栏 bottom>innerHeight-70
+        assertTrue(s.contains("var ih = window.innerHeight || 0"));
+        assertTrue(s.contains("r.top < 64 && r.height <= 72 && r.bottom > 0"));
+        assertTrue(s.contains("r.bottom > ih - 70 && r.top < ih"));
+        // 标题 pill 排除：class 含 bg-fill-blur-thick 的 BUTTON 不进名单
+        // （debug23 就是误点它才弹出旁聊任务列表的）
+        assertTrue(s.contains(
+                "e.tagName === 'BUTTON' && cls(e).indexOf('bg-fill-blur-thick') >= 0"));
+        // 排序与上限：顶部按 left 升序在前、底部按 left 升序在后，合计上限 14 条
+        assertTrue(s.contains("return a.r.left - b.r.left"));
+        assertTrue(s.contains("top.concat(bottom).slice(0, 14)"));
+        // 逐个 step=0 回传，格式 tag|class前40|文本前16|aria前20|href前48|w×h@x,y（含 href 抓取）
+        assertTrue(s.contains("function surveyBars()"));
+        assertTrue(s.contains("report(0, false,"));
+        assertTrue(s.contains("cls(p.e).slice(0, 40)"));
+        assertTrue(s.contains("normText(p.e.textContent).slice(0, 16)"));
+        assertTrue(s.contains("normText(ariaOf(p.e)).slice(0, 20)"));
+        assertTrue(s.contains("e.getAttribute('href')"));
+        assertTrue(s.contains("hrefOf(p.e).slice(0, 48)"));
+        // step2 只测绘：测绘函数体内没有任何点击调用
+        String survey = s.substring(s.indexOf("function surveyBars()"),
+                s.indexOf("function findNamedEntry("));
+        assertTrue(!survey.contains(".click("));
+        assertTrue(!survey.contains("fireClickSequence"));
     }
 
     @Test
-    public void inPageCardTapScript_step3PollsAfterDrawerAndDumps() {
+    public void inPageCardTapScript_step3ClicksOnlyNamedEntry() {
         String s = CharmHarvestHelper.buildInPageCardTapScript();
-        // step3：抽屉打开后轮询约 2.5 秒（10×250ms）再找卡，找到走 clickCard(el, 3)
-        assertTrue(s.contains("function seekDrawerCard(tries)"));
-        assertTrue(s.contains("clickCard(el, 3)"));
-        assertTrue(s.contains("tries >= 10"));
-        // 仍没有：倾倒抽屉区域（左侧 85% 宽内）可点击元素 step=0（只报不点），
-        // 格式 tag|class前60|文本前16|aria-label前24|w×h@x,y，最多 10 条
-        assertTrue(s.contains("(window.innerWidth || 0) * 0.85"));
-        assertTrue(s.contains("dumped < 10"));
-        assertTrue(s.contains("report(0, false,"));
-        assertTrue(s.contains("cls(e).slice(0, 60)"));
-        assertTrue(s.contains("normText(e.textContent).slice(0, 16)"));
-        assertTrue(s.contains("normText(aria).slice(0, 24)"));
-        assertTrue(s.contains("report(3, false, 'no-card-after-drawer')"));
+        // 精确命名命中：文本/aria/href 任一含「审批」/「预定任务」/approvals/scheduled
+        assertTrue(s.contains("function findNamedEntry(picked)"));
+        assertTrue(s.contains("hay.indexOf('审批') >= 0"));
+        assertTrue(s.contains("hay.indexOf('预定任务') >= 0"));
+        assertTrue(s.contains("hay.indexOf('approvals') >= 0"));
+        assertTrue(s.contains("hay.indexOf('scheduled') >= 0"));
+        assertTrue(s.contains(".toLowerCase()"));
+        // 命中才派发点击序列并报 step3 ok，随后走 step4 等面板
+        assertTrue(s.contains("fireClickSequence(entry)"));
+        assertTrue(s.contains("report(3, true, briefRect(entry))"));
+        // 无命中报 no-named-entry 且不点任何东西（主流程里唯一的点击点在命中分支内）
+        assertTrue(s.contains("report(3, false, 'no-named-entry')"));
+        assertTrue(s.contains("if (!entry)"));
     }
 
     @Test
@@ -210,6 +225,14 @@ public class CharmHarvestHelperTest {
         assertTrue(!s.contains("https://muse.ai/"));
         assertTrue(!s.contains("bestLeft"));
         assertTrue(!s.contains("report(1, false, 'no-card')"));
+        // debug23 抽屉路线已整条删除：找抽屉/开抽屉/抽屉内找卡/抽屉倾倒
+        // 及其失败 detail 都不得残留（用片段断言，避免测试源码里出现整词）
+        assertTrue(!s.contains("findDrawerButton"));
+        assertTrue(!s.contains("seekDrawerCard"));
+        assertTrue(!s.contains("dumpDrawerClickables"));
+        assertTrue(!s.contains("after-drawer"));
+        assertTrue(!s.contains("drawer-btn"));
+        assertTrue(!s.contains("打开聊天"));
     }
 
     @Test

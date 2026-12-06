@@ -44,10 +44,13 @@ package com.seekstars.muselauncher;
  * onClick 的组件本体；手机旁聊页在左侧抽屉关闭时深搜不到这张卡。
  * debug22 的「借用主会话真卡」方案已被用户否决（电脑端旁聊里卡本
  * 来就能点，说明卡在旁聊页内只是手机布局下没直接渲染）。debug23
- * 改走页内路线：宿主点悬浮卡后对**当前旁聊页**执行
- * {@link #buildInPageCardTapScript()}——先深搜页内真卡，找不到就
- * 打开左侧抽屉再找，找到后对卡本体派发真实点击序列，走它自己的
- * handler 在页内弹出审批面板，全程不离开旁聊页。
+ * 曾走「开左侧抽屉再找卡」，真机证伪：被语义误命中的其实是旁聊
+ * 标题按钮（隐藏文本含「打开聊天和旁聊」），点它弹出的只是旁聊
+ * 会话任务列表，里面没有卡——抽屉路线已整条删除。debug24 改走
+ * 测绘+定向：宿主点悬浮卡后对**当前旁聊页**执行
+ * {@link #buildInPageCardTapScript()}——先深搜页内真卡；没有则只
+ * 测绘顶部栏/底部栏的可点击元素（含 href）回传日志，再仅对文本/
+ * aria/href 精确命中「审批/预定任务」的入口派发点击，其余一律不点。
  *
  * 注入落点：MainActivity.onPageFinished 的既有同步点（与 TaskProbe 并列），
  * 所有 muse.ai 页面都注入；没有原生卡的页面（旁聊等）扫不到目标就静默。
@@ -70,28 +73,27 @@ public final class CharmHarvestHelper {
     }
 
     /**
-     * 悬浮卡点击的页内触发脚本（debug23）：用户点悬浮卡时宿主对
+     * 悬浮卡点击的页内触发脚本（debug24）：用户点悬浮卡时宿主对
      * **当前旁聊页**执行本脚本，全程不离开旁聊页——
      * step1：全页深搜原装卡（快路径 querySelector + 含 shadow DOM
      * 的 walkAll 慢路径，与采集器找卡同口径），找到就对**卡元素
      * 本体**依次 dispatch pointerdown→mousedown→pointerup→mouseup→
      * click（bubbles/cancelable，坐标取元素中心），再调 el.click()
      * 兜底，报 step=1 ok=true detail=brief(卡元素)，step2/3 报
-     * skipped；找不到先不报错，继续 step2；
-     * step2：找抽屉开关（button/[role=button] 中 aria-label 或文本
-     * 含「打开聊天」/「旁聊」/open chat/menu，或位于左上区域
-     * rect.left&lt;70、rect.top&lt;70 且内含 svg/img 的第一个按钮），
-     * 找到 click 打开抽屉，报 step=2 ok=true detail=brief+rect；
-     * 找不到报 step=2 ok=false detail=no-drawer-btn、step=3 skipped
-     * 后结束；
-     * step3：抽屉打开后轮询最多约 2.5 秒再找卡，出现就同样点卡
-     * 本体，报 step=3 ok=true；仍没有则把抽屉区域（左侧 85% 宽内）
-     * 的可点击元素逐个以 step=0 倾倒回传（最多 10 条，只报不点），
-     * 报 step=3 ok=false detail=no-card-after-drawer；
-     * step4：任一步点中卡后，轮询最多约 2.5 秒等审批面板出现——
-     * 可见元素文本含「审批」，或出现 role=dialog /
-     * [data-state="open"] 的可见弹层 → ok=true，超时报
-     * detail=panel-timeout。
+     * skipped，再走 step4；找不到先不报错，继续 step2；
+     * step2：只测绘不点击——枚举顶部栏（rect.top&lt;64 且高≤72）与
+     * 底部栏（rect.bottom&gt;innerHeight-70）的可点击元素
+     * （A/BUTTON/[role=button]/[role=tab]），排除标题 pill（class
+     * 含 bg-fill-blur-thick 的 BUTTON），顶部按 left 升序在前、
+     * 底部按 left 升序在后、合计上限 14 条，逐个以 step=0 回传
+     * （tag|class前40|文本前16|aria前20|href前48|w×h@x,y）；
+     * step3：在 step2 名单里找文本/aria/href 精确命中「审批」/
+     * 「预定任务」/approvals/scheduled 的元素，有才对它派发同样的
+     * 点击序列并报 step=3 ok=true，然后走 step4；无命中报
+     * step=3 ok=false detail=no-named-entry，不点任何东西；
+     * step4：点中后轮询最多约 2.5 秒等审批面板出现——可见元素
+     * 文本含「审批」，或出现 role=dialog / [data-state="open"] 的
+     * 可见弹层 → ok=true，超时报 detail=panel-timeout。
      * 每步结果经 MuseCharm 桥 onTapStep 回传（kind=tapStep），宿主
      * 在 DIAG 下打 `tap step` 日志。脚本只由用户点击手势触发，
      * 不随页面注入常驻。
@@ -193,65 +195,63 @@ public final class CharmHarvestHelper {
         sb.append("    }\n");
         sb.append("    return null;\n");
         sb.append("  }\n");
-        sb.append("  function isButtonLike(e) {\n");
-        sb.append("    return !!e && (e.tagName === 'BUTTON'\n");
-        sb.append("      || (e.getAttribute && e.getAttribute('role') === 'button'));\n");
+        sb.append("  function isSurveyClickable(e) {\n");
+        sb.append("    if (!e) return false;\n");
+        sb.append("    if (e.tagName === 'A' || e.tagName === 'BUTTON') return true;\n");
+        sb.append("    if (!e.getAttribute) return false;\n");
+        sb.append("    var role = '';\n");
+        sb.append("    try { role = e.getAttribute('role') || ''; } catch (err) {}\n");
+        sb.append("    return role === 'button' || role === 'tab';\n");
         sb.append("  }\n");
-        sb.append("  function isClickable(e) {\n");
-        sb.append("    return !!e && (e.tagName === 'A' || isButtonLike(e));\n");
+        sb.append("  function hrefOf(e) {\n");
+        sb.append("    try { return e.getAttribute('href') || ''; } catch (err) { return ''; }\n");
         sb.append("  }\n");
-        sb.append("  function hasMedia(e) {\n");
-        sb.append("    var all = [];\n");
-        sb.append("    try { all = walkAll(e, []); } catch (err) { return false; }\n");
-        sb.append("    for (var i = 0; i < all.length; i++) {\n");
-        sb.append("      if (all[i].tagName === 'IMG' || all[i].tagName === 'SVG') return true;\n");
-        sb.append("    }\n");
-        sb.append("    return false;\n");
+        sb.append("  function ariaOf(e) {\n");
+        sb.append("    try { return e.getAttribute('aria-label') || ''; } catch (err) { return ''; }\n");
         sb.append("  }\n");
-        sb.append("  // step2：抽屉开关——语义命中（aria-label/文本）优先于位置兜底，\n");
-        sb.append("  // 都按文档顺序取第一个可见的 button/[role=button]\n");
-        sb.append("  function findDrawerButton() {\n");
+        sb.append("  // step2：只测绘不点击——枚举顶部栏（top<64、高≤72）与底部栏\n");
+        sb.append("  // （bottom>innerHeight-70）的可点击元素逐个 step=0 回传（含 href），\n");
+        sb.append("  // 标题 pill（bg-fill-blur-thick 的 BUTTON）排除；返回最终名单\n");
+        sb.append("  // （顶部按 left 升序在前、底部按 left 升序在后，合计上限 14 条）\n");
+        sb.append("  function surveyBars() {\n");
+        sb.append("    var ih = window.innerHeight || 0;\n");
         sb.append("    var all = allElements();\n");
+        sb.append("    var top = [], bottom = [];\n");
         sb.append("    for (var i = 0; i < all.length; i++) {\n");
         sb.append("      var e = all[i];\n");
-        sb.append("      if (!isButtonLike(e) || !visible(e)) continue;\n");
-        sb.append("      var aria = '';\n");
-        sb.append("      try { aria = e.getAttribute('aria-label') || ''; } catch (err) {}\n");
-        sb.append("      var hay = (normText(aria) + ' ' + normText(e.textContent)).toLowerCase();\n");
-        sb.append("      if (hay.indexOf('打开聊天') >= 0 || hay.indexOf('旁聊') >= 0\n");
-        sb.append("          || hay.indexOf('open chat') >= 0 || hay.indexOf('menu') >= 0) return e;\n");
+        sb.append("      if (!isSurveyClickable(e)) continue;\n");
+        sb.append("      if (e.tagName === 'BUTTON' && cls(e).indexOf('bg-fill-blur-thick') >= 0) continue;\n");
+        sb.append("      var r = rectOf(e);\n");
+        sb.append("      if (!r || r.width <= 0 || r.height <= 0) continue;\n");
+        sb.append("      if (r.top < 64 && r.height <= 72 && r.bottom > 0) { top.push({ e: e, r: r }); continue; }\n");
+        sb.append("      if (ih > 0 && r.bottom > ih - 70 && r.top < ih) bottom.push({ e: e, r: r });\n");
         sb.append("    }\n");
-        sb.append("    for (var j = 0; j < all.length; j++) {\n");
-        sb.append("      var b = all[j];\n");
-        sb.append("      if (!isButtonLike(b) || !visible(b)) continue;\n");
-        sb.append("      var r = rectOf(b);\n");
-        sb.append("      if (r && r.left < 70 && r.top < 70 && hasMedia(b)) return b;\n");
+        sb.append("    var byLeft = function (a, b) { return a.r.left - b.r.left; };\n");
+        sb.append("    top.sort(byLeft);\n");
+        sb.append("    bottom.sort(byLeft);\n");
+        sb.append("    var picked = top.concat(bottom).slice(0, 14);\n");
+        sb.append("    for (var j = 0; j < picked.length; j++) {\n");
+        sb.append("      var p = picked[j];\n");
+        sb.append("      report(0, false, (p.e.tagName || '') + '|' + cls(p.e).slice(0, 40)\n");
+        sb.append("        + '|' + normText(p.e.textContent).slice(0, 16)\n");
+        sb.append("        + '|' + normText(ariaOf(p.e)).slice(0, 20)\n");
+        sb.append("        + '|' + hrefOf(p.e).slice(0, 48)\n");
+        sb.append("        + '|' + Math.round(p.r.width) + 'x' + Math.round(p.r.height)\n");
+        sb.append("        + '@' + Math.round(p.r.left) + ',' + Math.round(p.r.top));\n");
+        sb.append("    }\n");
+        sb.append("    return picked;\n");
+        sb.append("  }\n");
+        sb.append("  // step3：只认精确命名入口——文本/aria/href 任一命中\n");
+        sb.append("  // 「审批」/「预定任务」/approvals/scheduled 才点，其余不点\n");
+        sb.append("  function findNamedEntry(picked) {\n");
+        sb.append("    for (var i = 0; i < picked.length; i++) {\n");
+        sb.append("      var e = picked[i].e;\n");
+        sb.append("      var hay = (normText(e.textContent) + ' ' + normText(ariaOf(e))\n");
+        sb.append("        + ' ' + hrefOf(e)).toLowerCase();\n");
+        sb.append("      if (hay.indexOf('审批') >= 0 || hay.indexOf('预定任务') >= 0\n");
+        sb.append("          || hay.indexOf('approvals') >= 0 || hay.indexOf('scheduled') >= 0) return e;\n");
         sb.append("    }\n");
         sb.append("    return null;\n");
-        sb.append("  }\n");
-        sb.append("  function clickDrawer(el) {\n");
-        sb.append("    try { if (el.click) { el.click(); return true; } } catch (e) {}\n");
-        sb.append("    try { fire(el, 'click'); return true; } catch (e) { return false; }\n");
-        sb.append("  }\n");
-        sb.append("  // step3 失败倾倒：抽屉区域（左侧 85% 宽内）可点击元素只报不点\n");
-        sb.append("  function dumpDrawerClickables() {\n");
-        sb.append("    var limit = (window.innerWidth || 0) * 0.85;\n");
-        sb.append("    var all = allElements();\n");
-        sb.append("    var dumped = 0;\n");
-        sb.append("    for (var i = 0; i < all.length && dumped < 10; i++) {\n");
-        sb.append("      var e = all[i];\n");
-        sb.append("      if (!isClickable(e)) continue;\n");
-        sb.append("      var r = rectOf(e);\n");
-        sb.append("      if (!r || r.width <= 0 || r.height <= 0 || !(r.left < limit)) continue;\n");
-        sb.append("      var aria = '';\n");
-        sb.append("      try { aria = e.getAttribute('aria-label') || ''; } catch (err) {}\n");
-        sb.append("      report(0, false, (e.tagName || '') + '|' + cls(e).slice(0, 60)\n");
-        sb.append("        + '|' + normText(e.textContent).slice(0, 16)\n");
-        sb.append("        + '|' + normText(aria).slice(0, 24)\n");
-        sb.append("        + '|' + Math.round(r.width) + 'x' + Math.round(r.height)\n");
-        sb.append("        + '@' + Math.round(r.left) + ',' + Math.round(r.top));\n");
-        sb.append("      dumped++;\n");
-        sb.append("    }\n");
         sb.append("  }\n");
         sb.append("  function panelPresent() {\n");
         sb.append("    try {\n");
@@ -270,40 +270,30 @@ public final class CharmHarvestHelper {
         sb.append("    if (tries >= 10) { report(4, false, 'panel-timeout'); return; }\n");
         sb.append("    setTimeout(function () { waitPanel(tries + 1); }, 250);\n");
         sb.append("  }\n");
-        sb.append("  function clickCard(el, step) {\n");
+        sb.append("  function fireClickSequence(el) {\n");
         sb.append("    var types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];\n");
         sb.append("    for (var i = 0; i < types.length; i++) fire(el, types[i]);\n");
         sb.append("    try { el.click(); } catch (e) {}\n");
+        sb.append("  }\n");
+        sb.append("  function clickCard(el, step) {\n");
+        sb.append("    fireClickSequence(el);\n");
         sb.append("    report(step, true, brief(el));\n");
         sb.append("    if (step === 1) { report(2, false, 'skipped'); report(3, false, 'skipped'); }\n");
         sb.append("    waitPanel(0);\n");
         sb.append("  }\n");
-        sb.append("  function seekDrawerCard(tries) {\n");
-        sb.append("    var el = findCard();\n");
-        sb.append("    if (el) { clickCard(el, 3); return; }\n");
-        sb.append("    if (tries >= 10) {\n");
-        sb.append("      dumpDrawerClickables();\n");
-        sb.append("      report(3, false, 'no-card-after-drawer');\n");
-        sb.append("      return;\n");
-        sb.append("    }\n");
-        sb.append("    setTimeout(function () { seekDrawerCard(tries + 1); }, 250);\n");
-        sb.append("  }\n");
-        sb.append("  // 主流程：step1 页内已有真卡直接点；否则 step2 开抽屉、step3 再找卡\n");
+        sb.append("  // 主流程：step1 页内已有真卡直接点；否则 step2 测绘顶/底栏，\n");
+        sb.append("  // step3 只点精确命名的审批/预定任务入口，无命中不点任何东西\n");
         sb.append("  var direct = findCard();\n");
         sb.append("  if (direct) { clickCard(direct, 1); return; }\n");
-        sb.append("  var drawerBtn = findDrawerButton();\n");
-        sb.append("  if (!drawerBtn) {\n");
-        sb.append("    report(2, false, 'no-drawer-btn');\n");
-        sb.append("    report(3, false, 'skipped');\n");
+        sb.append("  var pickedBars = surveyBars();\n");
+        sb.append("  var entry = findNamedEntry(pickedBars);\n");
+        sb.append("  if (!entry) {\n");
+        sb.append("    report(3, false, 'no-named-entry');\n");
         sb.append("    return;\n");
         sb.append("  }\n");
-        sb.append("  if (!clickDrawer(drawerBtn)) {\n");
-        sb.append("    report(2, false, 'click-failed');\n");
-        sb.append("    report(3, false, 'skipped');\n");
-        sb.append("    return;\n");
-        sb.append("  }\n");
-        sb.append("  report(2, true, briefRect(drawerBtn));\n");
-        sb.append("  seekDrawerCard(0);\n");
+        sb.append("  fireClickSequence(entry);\n");
+        sb.append("  report(3, true, briefRect(entry));\n");
+        sb.append("  waitPanel(0);\n");
         sb.append("})();\n");
         return sb.toString();
     }
