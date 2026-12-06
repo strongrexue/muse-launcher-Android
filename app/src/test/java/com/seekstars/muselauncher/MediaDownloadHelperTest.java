@@ -358,6 +358,89 @@ public class MediaDownloadHelperTest {
     }
 
     @Test
+    public void suggestedName_beatsContentDisposition() {
+        // 页面 download 属性与 CD 同权威且更贴近用户看到的名字：排在 CD 之前
+        MediaDownloadHelper.Destination d = MediaDownloadHelper.resolveDestination(
+                "blob:https://muse.ai/8fd5cf79-f930-4606-94b5-7c2560b2d2fb",
+                "attachment; filename=\"other.zip\"",
+                "application/octet-stream",
+                "Muse_test",
+                "page-name.apk");
+        assertEquals("page-name.apk", d.fileName);
+        assertEquals("application/vnd.android.package-archive", d.mimeType);
+    }
+
+    @Test
+    public void suggestedNameExtension_determinesMimeOverOctetStream() {
+        // blob 实景：CD 为空、mime 只有 octet-stream，靠页面指定名的后缀定 MIME
+        MediaDownloadHelper.Destination d = MediaDownloadHelper.resolveDestination(
+                "blob:https://muse.ai/8fd5cf79-f930-4606-94b5-7c2560b2d2fb",
+                null,
+                "application/octet-stream",
+                "Muse_test",
+                "muse-launcher-diag4.apk");
+        assertEquals("muse-launcher-diag4.apk", d.fileName);
+        assertEquals("application/vnd.android.package-archive", d.mimeType);
+        assertEquals(MediaDownloadHelper.Category.DOWNLOAD, d.category);
+        assertEquals("Download/Muse", d.relativePath);
+    }
+
+    @Test
+    public void noSuggestedName_keepsLegacyBehavior() {
+        // null 与空串都等价于没这个信号：旧兜底链逐字不变
+        MediaDownloadHelper.Destination withNull = MediaDownloadHelper.resolveDestination(
+                "blob:https://muse.ai/abcdef-1234",
+                null, "application/octet-stream", "Muse_test", null);
+        assertEquals("Muse_test.bin", withNull.fileName);
+        assertEquals("application/octet-stream", withNull.mimeType);
+
+        MediaDownloadHelper.Destination withEmpty = MediaDownloadHelper.resolveDestination(
+                "blob:https://muse.ai/abcdef-1234",
+                null, "application/octet-stream", "Muse_test", "");
+        assertEquals("Muse_test.bin", withEmpty.fileName);
+
+        // 有 CD 时空 suggestedName 不干扰 CD 命中
+        MediaDownloadHelper.Destination withCd = MediaDownloadHelper.resolveDestination(
+                "blob:https://muse.ai/12345",
+                "attachment; filename=\"poster.png\"",
+                "image/png", "Muse_test", "");
+        assertEquals("poster.png", withCd.fileName);
+    }
+
+    @Test
+    public void diagHook_reportsSuggestedSource() {
+        CapturingDiagListener cap = new CapturingDiagListener();
+        MediaDownloadHelper.setDiagListener(cap);
+        try {
+            MediaDownloadHelper.resolveDestination(
+                    "blob:https://muse.ai/8fd5cf79-f930-4606-94b5-7c2560b2d2fb",
+                    null,
+                    "application/octet-stream",
+                    "Muse_test",
+                    "muse-launcher-diag4.apk");
+        } finally {
+            MediaDownloadHelper.setDiagListener(null);
+        }
+        assertEquals(1, cap.resolvedCount);
+        assertEquals("页面指定", cap.nameSource);
+        assertEquals("muse-launcher-diag4.apk", cap.rawName);
+        assertEquals("muse-launcher-diag4.apk", cap.fileName);
+    }
+
+    @Test
+    public void blobNameCapture_scriptWiring() {
+        String cap = MediaDownloadHelper.buildBlobNameCaptureScript();
+        assertTrue(cap.contains("__museBlobNameCap"));
+        assertTrue(cap.contains("__museBlobNames"));
+        assertTrue(cap.contains("noteSuggestedName"));
+        assertTrue(cap.contains("HTMLAnchorElement"));
+        // fetch 脚本在 onBegin 时从页面映射里带上指定名
+        String fetch = MediaDownloadHelper.buildWebFetchDownloadScript(
+                "tok1", "blob:https://muse.ai/1");
+        assertTrue(fetch.contains("__museBlobNames"));
+    }
+
+    @Test
     public void formatBytes_andProgressPercent() {
         assertEquals("0 B", MediaDownloadHelper.formatBytes(-5));
         assertEquals("512 B", MediaDownloadHelper.formatBytes(512));

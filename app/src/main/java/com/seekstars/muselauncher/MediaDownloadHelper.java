@@ -345,14 +345,33 @@ public final class MediaDownloadHelper {
     /** 根据 URL、Content-Disposition、MIME 推导最终保存位置（目录 + 归一化 MIME + 合法文件名） */
     public static Destination resolveDestination(String url, String contentDisposition,
                                                  String rawMimeType, String defaultStem) {
+        return resolveDestination(url, contentDisposition, rawMimeType, defaultStem, null);
+    }
+
+    /**
+     * 带页面指定名的版本：suggestedName 是页面里附件链接的 download 属性值
+     * （blob: 下载唯一的真实文件名来源，由注入脚本捕获后经桥回传）。
+     * 它与响应头 CD 同权威且更贴近用户看到的名字，排在所有来源之前；
+     * 带后缀时 resolveMimeType 的「扩展名定 MIME」会覆盖 octet-stream 等无信息 MIME。
+     * suggestedName 为空时行为与四参版本逐字一致。
+     */
+    public static Destination resolveDestination(String url, String contentDisposition,
+                                                 String rawMimeType, String defaultStem,
+                                                 String suggestedName) {
         FileNameHit hit = extractFileNameHit(url, contentDisposition);
         String rawName = hit.name;
+        String hitSource = hit.source;
+        String suggested = suggestedName == null ? null : baseNameOnly(suggestedName);
+        if (suggested != null) {
+            rawName = suggested;
+            hitSource = SOURCE_SUGGESTED;
+        }
         String mime = resolveMimeType(url, rawName, rawMimeType);
         String stem = (defaultStem != null && !defaultStem.isEmpty())
                 ? defaultStem : defaultTimestampStem();
         String sanitized = sanitizeFileName(rawName, stem);
         // sanitize 兜底回 stem（原名是 "download" 或清洗后为空）时，名字实际来自时间戳
-        String nameSource = sanitized.equals(stem) ? SOURCE_TIMESTAMP : hit.source;
+        String nameSource = sanitized.equals(stem) ? SOURCE_TIMESTAMP : hitSource;
         String finalName = ensureExtension(sanitized, mime);
         if (extensionOf(finalName) == null) {
             // 所有信号用尽仍无后缀：补 .bin，绝不落一个无后缀文件
@@ -421,6 +440,7 @@ public final class MediaDownloadHelper {
     }
 
     // 名字来源标签（诊断打点口径，与 DiagLog 里的一行摘要共用这套字面量）
+    static final String SOURCE_SUGGESTED = "页面指定";
     static final String SOURCE_CD = "CD";
     static final String SOURCE_RCD_PARAM = "RCD参数";
     static final String SOURCE_FILENAME_PARAM = "filename参数";
@@ -656,6 +676,40 @@ public final class MediaDownloadHelper {
     }
 
     /**
+     * 捕获页面为 blob: 下载指定的文件名：附件卡片的真实文件名只存在于页面 JS 里
+     * （链接的 download 属性），WebView 的 DownloadListener 与 fetch 响应头都拿不到。
+     * 本脚本覆写 HTMLAnchorElement.prototype.click——点 blob: 链接且 download 非空时，
+     * 把 (href → download) 记入页面内映射 window.__museBlobNames，并立即经
+     * MuseDownload.noteSuggestedName 回传原生（原生侧按 blob url 存，供
+     * DownloadListener 路径查）；另加 document 捕获阶段 click 监听作备份
+     * （覆盖不走 .click() 的真实手势点击）。幂等：重复注入不重复覆写。
+     */
+    public static String buildBlobNameCaptureScript() {
+        return "(function(){try{"
+                + "if(window.__museBlobNameCap)return;"
+                + "window.__museBlobNameCap=true;"
+                + "var map=window.__museBlobNames=window.__museBlobNames||{};"
+                + "function note(a){try{"
+                + "if(!a||typeof a.href!=='string')return;"
+                + "var dl=a.download;"
+                + "if(typeof dl!=='string'||!dl)return;"
+                + "if(a.href.indexOf('blob:')!==0)return;"
+                + "map[a.href]=dl;"
+                + "var b=window.MuseDownload;"
+                + "if(b&&b.noteSuggestedName)b.noteSuggestedName(a.href,dl);"
+                + "}catch(e){}}"
+                + "var proto=HTMLAnchorElement.prototype;"
+                + "var origClick=proto.click;"
+                + "proto.click=function(){note(this);return origClick.apply(this,arguments);};"
+                + "document.addEventListener('click',function(ev){"
+                + "try{var t=ev.target;"
+                + "var a=t&&typeof t.closest==='function'?t.closest('a'):null;"
+                + "note(a);}catch(e){}"
+                + "},true);"
+                + "}catch(e){}})();";
+    }
+
+    /**
      * 在 WebView 内以当前账号 Cookie 与代理上下文流式拉取资源（支持 blob:/http:/https:）：
      * 优先使用 ReadableStream 边读边按 ~240 KB 分块回传给原生 @JavascriptInterface，
      * 大视频下载峰值内存仅约 2 MB，避免整包 arrayBuffer() 撑爆内存。
@@ -702,6 +756,8 @@ public final class MediaDownloadHelper {
                 + "var b=window.MuseDownload;"
                 + "if(!b)return;"
                 + "var CHUNK=245760;"
+                + "var sn='';"
+                + "try{var nm=window.__museBlobNames;if(nm&&typeof nm[url]==='string')sn=nm[url];}catch(e){}"
                 + "function cancelled(){try{return !!(b.isCancelled&&b.isCancelled(token));}catch(e){return false;}}"
                 + "function emitSlice(u8){"
                 + "for(var off=0;off<u8.length;off+=CHUNK){"
@@ -734,7 +790,7 @@ public final class MediaDownloadHelper {
                 + "}"
                 + "var v=step.value;"
                 + "if(v&&v.length>0){"
-                + "if(!started){started=true;b.onBegin(token,ct,cd,cl);}"
+                + "if(!started){started=true;b.onBegin(token,ct,cd,cl,sn);}"
                 + "total+=v.length;"
                 + "if(!emitSlice(v)){try{reader.cancel();}catch(e){}return;}"
                 + "}"
@@ -747,7 +803,7 @@ public final class MediaDownloadHelper {
                 + "if(cancelled())return;"
                 + "var u8=new Uint8Array(buf);"
                 + "if(u8.length===0)throw new Error('EMPTY');"
-                + "b.onBegin(token,ct,cd,u8.length);"
+                + "b.onBegin(token,ct,cd,u8.length,sn);"
                 + "if(!emitSlice(u8))return;"
                 + "b.onEnd(token);"
                 + "});"

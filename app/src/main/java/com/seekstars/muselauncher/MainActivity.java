@@ -97,8 +97,10 @@ import java.io.File;
 import java.io.IOException;
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -287,6 +289,20 @@ public class MainActivity extends AppCompatActivity {
     private final ExecutorService downloadExecutor = new ThreadPoolExecutor(
             0, 1, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
     private final Map<String, WebDownloadSession> activeWebDownloads = new ConcurrentHashMap<>();
+    /**
+     * 页面回传的 blob 下载指定名（blob url → download 属性值）：注入脚本在链接被点时
+     * 经 MuseDownload.noteSuggestedName 写入，DownloadListener 路径按 url 查。
+     * 有界访问序 LRU（最多 32 条），桥回调在 WebView 内部线程触发，故同步包装。
+     */
+    private final Map<String, String> blobSuggestedNames = Collections.synchronizedMap(
+            new LinkedHashMap<String, String>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                    return size() > 32;
+                }
+            });
+    /** 诊断版浮动探针按钮（仅 BuildConfig.DIAG 时创建，正式版恒为 null） */
+    private TextView diagScrollProbeButton;
     private String bannerDownloadToken;
     private boolean bannerShowsApkReady;
     private MediaDownloadHelper.SavedMedia lastSavedMedia;
@@ -453,6 +469,7 @@ public class MainActivity extends AppCompatActivity {
         textBackToMuse = findViewById(R.id.textBackToMuse);
         webLoadProgress = findViewById(R.id.webLoadProgress);
         fullscreenVideoContainer = findViewById(R.id.fullscreenVideoContainer);
+        if (BuildConfig.DIAG) setupDiagScrollProbeButton();
         downloadBanner = findViewById(R.id.downloadBanner);
         downloadBadge = findViewById(R.id.downloadBadge);
         downloadBadgeIcon = findViewById(R.id.downloadBadgeIcon);
@@ -2188,6 +2205,7 @@ public class MainActivity extends AppCompatActivity {
                     }
                 }
                 view.evaluateJavascript(MediaDownloadHelper.buildRevokeObjectUrlGuardScript(), null);
+                view.evaluateJavascript(MediaDownloadHelper.buildBlobNameCaptureScript(), null);
                 if (a.id != store.getCurrentId()) return;
                 if (webErrored.get((int) a.id, false)) {
                     showErrorOverlay(null); // 错误页已渲染，保持遮罩等用户重试
@@ -2701,12 +2719,21 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 诊断版专用：消费 DiagActivity 排队的页面滚动探针——对当前账号 WebView 执行
-     * ScrollProbe.SCRIPT，把面板滚动容器的几何/计算样式/程序滚动结果逐行写进
-     * DiagLog（标签 ScrollProbe）。正式版 BuildConfig.DIAG=false，永不触发。
+     * 诊断版专用：消费 DiagActivity 排队的页面滚动探针。正式版
+     * BuildConfig.DIAG=false，永不触发。
      */
     private void maybeRunScrollProbeDiag() {
         if (!ScrollProbe.consume()) return;
+        executeScrollProbeDiag();
+    }
+
+    /**
+     * 诊断版专用：对当前账号 WebView 执行 ScrollProbe.SCRIPT，把面板滚动容器的
+     * 几何/计算样式/程序滚动结果逐行写进 DiagLog（标签 ScrollProbe）。
+     * 两个入口共用：DiagActivity 排队（onResume 消费）与 WebView 上方的浮动按钮
+     * （面板开着时直达，不经 Activity 切换，弹层不会被点外关闭）。
+     */
+    private void executeScrollProbeDiag() {
         WebView wv = currentWebView;
         if (wv == null) {
             DiagLog.log("ScrollProbe", "无当前 WebView，探针未执行");
@@ -2728,6 +2755,38 @@ public class MainActivity extends AppCompatActivity {
         } catch (Exception e) {
             DiagLog.log("ScrollProbe", "探针执行异常: " + e.getClass().getSimpleName());
         }
+    }
+
+    /**
+     * 诊断版专用：在 WebView 区域右下方放一个半透明浮动按钮「抓滚动」。
+     * 排队抓法有个死穴——用户开好面板后要去点抽屉/设置进诊断页，muse.ai 的弹层
+     * 会先被点外关闭，回主界面时探针只能抓到聊天页。原生按钮的点击不经过页面，
+     * 面板保持打开，点它即直接对当前 WebView 执行探针。仅 DIAG 创建，
+     * 正式版零变化（连视图都不建）。
+     */
+    private void setupDiagScrollProbeButton() {
+        if (!(mainContentArea instanceof FrameLayout)) return;
+        TextView btn = new TextView(this);
+        btn.setText("抓滚动");
+        btn.setTextSize(12);
+        btn.setTextColor(Color.WHITE);
+        btn.setGravity(Gravity.CENTER);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xB3000000);
+        bg.setCornerRadius(dp(16));
+        btn.setBackground(bg);
+        btn.setPadding(dp(12), dp(7), dp(12), dp(7));
+        btn.setAlpha(0.85f);
+        btn.setElevation(dp(8));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.BOTTOM | Gravity.END;
+        lp.rightMargin = dp(16);
+        // 避开右下角「回 Muse」悬浮按钮（底距 24dp、高 40dp）与页面底部输入框
+        lp.bottomMargin = dp(80);
+        ((FrameLayout) mainContentArea).addView(btn, lp);
+        diagScrollProbeButton = btn;
+        btn.setOnClickListener(v -> executeScrollProbeDiag());
     }
 
     @Override
@@ -3075,6 +3134,8 @@ public class MainActivity extends AppCompatActivity {
         final CookieManager cookieManager;
         final String proxy;
         final String customTreeUri;
+        /** 页面为该下载指定的文件名（download 属性），命名时优先于 CD 等一切来源 */
+        volatile String suggestedName;
         volatile String displayName;
         volatile boolean cancelled;
         volatile long downloadedBytes;
@@ -3085,7 +3146,7 @@ public class MainActivity extends AppCompatActivity {
         WebDownloadSession(String token, long accountId, String url, String userAgent, String referer,
                            String contentDisposition, String mimeType,
                            CookieManager cookieManager, String proxy, String customTreeUri,
-                           String displayName) {
+                           String displayName, String suggestedName) {
             this.token = token;
             this.accountId = accountId;
             this.url = url;
@@ -3097,6 +3158,7 @@ public class MainActivity extends AppCompatActivity {
             this.proxy = proxy;
             this.customTreeUri = customTreeUri;
             this.displayName = displayName;
+            this.suggestedName = suggestedName;
         }
     }
 
@@ -3145,17 +3207,33 @@ public class MainActivity extends AppCompatActivity {
         return s.length() <= max ? s : s.substring(0, max) + "…";
     }
 
+    /** 存入页面回传的 blob 指定名（桥回调线程调用，做基本清洗与长度上限） */
+    private void noteBlobSuggestedName(String url, String name) {
+        if (url == null || name == null) return;
+        String n = name.trim();
+        if (n.isEmpty() || n.length() > 300) return;
+        blobSuggestedNames.put(url, n);
+    }
+
+    /** 按 url 查页面指定名（DownloadListener 路径用）；无记录返回 null */
+    private String suggestedNameFor(String url) {
+        if (url == null) return null;
+        return blobSuggestedNames.get(url);
+    }
+
     private void handleWebDownload(WebView view, long accountId, String url,
                                    String userAgent, String contentDisposition, String mimeType) {
         if (url == null || url.trim().isEmpty()) return;
+        final String suggestedName = suggestedNameFor(url);
         if (BuildConfig.DIAG) {
             DiagLog.log("Download", "入口 handleWebDownload: url=" + describeUrlForDiag(url)
                     + " | CD=" + truncateForDiag(contentDisposition, 200)
-                    + " | mime=" + (mimeType == null ? "(无)" : mimeType));
+                    + " | mime=" + (mimeType == null ? "(无)" : mimeType)
+                    + " | sug=" + (suggestedName == null ? "(无)" : suggestedName));
         }
         final String customTreeUri = store != null ? store.getDownloadTreeUri() : "";
         MediaDownloadHelper.Destination preview = MediaDownloadHelper.resolveDestination(
-                url, contentDisposition, mimeType, null);
+                url, contentDisposition, mimeType, null, suggestedName);
 
         // 1. data: URL 直接本地解码写入（优先用户配置目录，未配置走默认 MediaStore）
         if (url.regionMatches(true, 0, "data:", 0, 5)) {
@@ -3206,7 +3284,7 @@ public class MainActivity extends AppCompatActivity {
         String referer = view != null ? view.getUrl() : START_URL;
         WebDownloadSession session = new WebDownloadSession(
                 token, accountId, url, userAgent, referer, contentDisposition, mimeType,
-                accountCookies, accountProxy, customTreeUri, preview.fileName);
+                accountCookies, accountProxy, customTreeUri, preview.fileName, suggestedName);
         activeWebDownloads.put(token, session);
         showDownloadProgressBanner(token, preview.fileName, 0L, 0L);
         if (view != null) {
@@ -3321,16 +3399,28 @@ public class MainActivity extends AppCompatActivity {
             return session == null || session.cancelled;
         }
 
+        /** 页面注入脚本回传：某 blob url 对应的 download 属性名（附件的真实文件名） */
         @JavascriptInterface
-        public void onBegin(String token, String contentType, String contentDisposition, long length) {
+        public void noteSuggestedName(String url, String name) {
+            noteBlobSuggestedName(url, name);
+        }
+
+        @JavascriptInterface
+        public void onBegin(String token, String contentType, String contentDisposition,
+                            long length, String suggestedName) {
             WebDownloadSession session = activeWebDownloads.get(token);
             if (session == null || session.cancelled) return;
+            if (suggestedName != null && !suggestedName.trim().isEmpty()) {
+                session.suggestedName = suggestedName.trim();
+                noteBlobSuggestedName(session.url, suggestedName);
+            }
             if (BuildConfig.DIAG) {
                 // 记 fetch 实际回的头（入参原值），与 handleWebDownload 入口的 WebView 口径对照
                 DiagLog.log("Download", "onBegin: url=" + describeUrlForDiag(session.url)
                         + " | ct=" + (contentType == null ? "(无)" : contentType)
                         + " | CD=" + truncateForDiag(contentDisposition, 200)
-                        + " | len=" + length);
+                        + " | len=" + length
+                        + " | sug=" + (session.suggestedName == null ? "(无)" : session.suggestedName));
             }
             session.totalBytes = Math.max(0L, length);
             downloadExecutor.execute(() -> {
@@ -3341,7 +3431,7 @@ public class MainActivity extends AppCompatActivity {
                     String mime = (contentType != null && !contentType.isEmpty())
                             ? contentType : session.mimeType;
                     MediaDownloadHelper.Destination dest = MediaDownloadHelper.resolveDestination(
-                            session.url, cd, mime, null);
+                            session.url, cd, mime, null, session.suggestedName);
                     session.displayName = dest.fileName;
                     session.pending = MediaDownloadHelper.openPendingDownload(
                             getApplicationContext(), dest, session.customTreeUri);
@@ -3513,7 +3603,8 @@ public class MainActivity extends AppCompatActivity {
     private void enqueuePublicDownloadManager(WebDownloadSession session, CookieManager cm) {
         try {
             MediaDownloadHelper.Destination dest = MediaDownloadHelper.resolveDestination(
-                    session.url, session.contentDisposition, session.mimeType, null);
+                    session.url, session.contentDisposition, session.mimeType, null,
+                    session.suggestedName);
             DownloadManager.Request req = new DownloadManager.Request(Uri.parse(session.url));
             req.setTitle(dest.fileName);
             req.setDescription("Download/Muse/" + dest.fileName);

@@ -14,6 +14,9 @@ package com.seekstars.muselauncher;
  *   ③ MainActivity.onResume 检查并 {@link #consume()} 标记，对当前账号 WebView
  *      执行 {@link #SCRIPT}，结果逐行写进 DiagLog（标签 ScrollProbe）；
  *   ④ 用户重开诊断页看日志。
+ * 另有浮动按钮路径（同为 DIAG 专用，MainActivity 在 WebView 上方放「抓滚动」）：
+ * 面板开着时直接点它即对当前 WebView 执行 {@link #SCRIPT} 并写日志，不经排队——
+ * 因为去点抽屉/设置会让 muse.ai 弹层被点外关闭，排队路径抓到的只是聊天页。
  *
  * 本类纯 Java、无 Android 依赖：标记、JS 结果解码（evaluateJavascript 回的是
  * JSON 编码字符串）与分行都可 JVM 单测；JS 本身只能真机验。
@@ -54,7 +57,11 @@ public final class ScrollProbe {
      *   对第一个候选沿 parentElement 上溯到 body 逐层各一行；
      *   每个候选与 document.scrollingElement 各做一次程序滚动测试
      *   （scrollTop += 120 后回读再恢复，判「可程序滚动:是/否」）；
-     *   无候选时记「未找到可滚候选」+ body/documentElement 的高。
+     *   无候选时记「未找到可滚候选」+ body/documentElement 的高；
+     *   末尾另加「锚点链」：用 TreeWalker 找可见文本含「批准记录」（退而求其次
+     *   含「批准」）的元素，不受候选过滤限制地输出它与最多 10 层祖先的几何，
+     *   并对最近的 overflowY 为 auto/scroll 的祖先做程序滚动测试——面板开着时
+     *   抓到的就是面板自己的滚动容器链，而不是被候选过滤漏掉的弹层。
      */
     public static final String SCRIPT =
             "(function(){try{"
@@ -88,6 +95,22 @@ public final class ScrollProbe {
             + "if(up===document.body)break;up=up.parentElement;d++}"
             + "for(i=0;i<C.length;i++)pt(C[i],'cand'+(i+1));"
             + "pt(document.scrollingElement,'scrollEl')}"
+            + "var anchor=null;"
+            + "try{"
+            + "var tw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT),nd;"
+            + "while(nd=tw.nextNode()){if((nd.nodeValue||'').indexOf('批准记录')>=0){anchor=nd.parentElement;break}}"
+            + "if(!anchor){tw=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);"
+            + "while(nd=tw.nextNode()){if((nd.nodeValue||'').indexOf('批准')>=0){anchor=nd.parentElement;break}}}"
+            + "}catch(x){}"
+            + "if(anchor){"
+            + "L.push('anchor '+ds(anchor));"
+            + "var au=anchor.parentElement,ad=0,at=false;"
+            + "while(au&&ad<10){L.push('aup'+ad+' '+ds(au));"
+            + "var aoy=cs(au,'overflow-y');"
+            + "if(!at&&(aoy==='auto'||aoy==='scroll')){pt(au,'aup'+ad);at=true}"
+            + "if(au===document.body)break;au=au.parentElement;ad++}"
+            + "if(!at)L.push('prog anchor链 无 auto/scroll 祖先');"
+            + "}else{L.push('未找到批准记录锚点')}"
             + "return L.join('\\n');"
             + "}catch(e){return 'probe-error: '+((e&&e.message)||e)}})()";
 
