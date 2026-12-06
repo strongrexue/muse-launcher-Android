@@ -12,6 +12,9 @@ public class Account {
     /** 图片头像：true 时使用 AvatarStore 保存的 acct_<id>.png（照片/SVG 转换而来） */
     public boolean hasImage;
 
+    /** 自定义聊天背景图：true 时使用 BackgroundStore 保存的 bg_<id>.jpg（按账号单独设置） */
+    public boolean hasBackground;
+
     /** 桌面快捷方式令牌：创建 pinned shortcut 时生成，启动时校验（防第三方 intent 冒开账号） */
     public String shortcutToken;
     /** 旧版单代理地址：仅作升级迁移来源与写盘镜像，新代码请用 proxyHome/proxyOutside */

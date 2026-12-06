@@ -130,6 +130,13 @@
     <string name="config_avatar_support">PNG / JPG / WebP / SVG</string>
     <string name="toast_avatar_invalid">Unable to read selected image (supports PNG / JPG / WebP / SVG)</string>
     <string name="toast_avatar_save_failed">Failed to save avatar image; previous avatar kept</string>
+    <string name="config_background">Chat Background</string>
+    <string name="config_background_hint">Per-account background image for the chat window, dimmed under a theme overlay so text stays readable</string>
+    <string name="config_background_pick">Choose Image</string>
+    <string name="config_background_clear">Restore Default</string>
+    <string name="config_background_on">Custom background in use</string>
+    <string name="toast_background_invalid">Unable to read selected image (supports PNG / JPG / WebP)</string>
+    <string name="toast_background_save_failed">Failed to save background image; previous background kept</string>
     <string name="toast_config_save_failed">Failed to save settings. Check storage space and try again</string>
     <!-- Home screen shortcut -->
     <string name="config_shortcut_title">Home Screen Shortcut</string>
@@ -210,6 +217,11 @@
     <string name="toast_auto_approve_set">Auto-Approve set to L%1$d · %2$s</string>
     <string name="toast_task_board_on">Task Board enabled; new chat tasks will appear automatically</string>
     <string name="toast_task_board_off">Task Board disabled and monitoring stopped</string>
+    <string name="gs_sound_title">Completion Sound</string>
+    <string name="gs_sound_sub_on">On · Plays a chime when any account finishes a reply, including background accounts</string>
+    <string name="gs_sound_sub_off">Off · No sound when replies complete</string>
+    <string name="toast_sound_on">Completion sound enabled</string>
+    <string name="toast_sound_off">Completion sound disabled</string>
     <string name="toast_language_changed">Language updated</string>
     <string name="gs_badge_both">L%d · Tasks</string>
     <string name="gs_badge_approve">Auto L%d</string>

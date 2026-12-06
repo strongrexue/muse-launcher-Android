@@ -155,6 +155,24 @@ public class AccountJsonCodecTest {
         assertEquals(ProxyResolver.MODE_HOME, out.get(0).proxyMode);
     }
 
+    /** 自定义背景标记：完整往返，旧数据缺省为 false */
+    @Test
+    public void roundTrip_preservesBackgroundFlag() {
+        List<Account> l = new ArrayList<>();
+        Account a = new Account(11, "有背景");
+        a.hasBackground = true;
+        l.add(a);
+        l.add(new Account(12, "无背景"));
+        String json = AccountJsonCodec.toJson(l);
+        List<Account> back = AccountJsonCodec.fromJsonOrNull(json);
+        assertEquals(2, back.size());
+        assertTrue(back.get(0).hasBackground);
+        assertFalse(back.get(1).hasBackground);
+
+        List<Account> legacy = AccountJsonCodec.fromJsonOrNull("[{\"id\":3,\"name\":\"n\"}]");
+        assertFalse(legacy.get(0).hasBackground);
+    }
+
     /** 旧数据 + hasImage 非法类型：回退默认值，不影响其余字段 */
     @Test
     public void malformedImageField_fallsBackToDefaults() {

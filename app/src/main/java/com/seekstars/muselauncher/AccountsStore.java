@@ -26,6 +26,7 @@ public class AccountsStore {
     private static final String KEY_AUTO_APPROVE = "auto_approve";
     private static final String KEY_AUTO_APPROVE_LEVEL = "auto_approve_level";
     private static final String KEY_TASK_BOARD_ENABLED = "task_board_enabled";
+    private static final String KEY_COMPLETION_SOUND = "completion_sound_enabled";
     private static final String KEY_LANGUAGE = "app_language";
 
     private final KeyValueStore prefs;
@@ -256,6 +257,15 @@ public class AccountsStore {
 
     public synchronized void setTaskBoardEnabled(boolean enabled) {
         prefs.putBoolean(KEY_TASK_BOARD_ENABLED, enabled);
+    }
+
+    /** 任务完成提示音是否开启（默认开启；开启时与任务面板共用同一任务探针脚本上报完成事件） */
+    public synchronized boolean isCompletionSoundEnabled() {
+        return prefs.getBoolean(KEY_COMPLETION_SOUND, true);
+    }
+
+    public synchronized void setCompletionSoundEnabled(boolean enabled) {
+        prefs.putBoolean(KEY_COMPLETION_SOUND, enabled);
     }
 
     /** 界面语言偏好：system（跟随系统，默认）/ zh（简体中文）/ en（English） */

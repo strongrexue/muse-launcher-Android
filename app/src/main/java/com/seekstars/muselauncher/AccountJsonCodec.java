@@ -22,6 +22,7 @@ final class AccountJsonCodec {
                 o.put("name", a.name);
                 o.put("avatar", a.avatar);
                 o.put("hasImage", a.hasImage);
+                o.put("has_background", a.hasBackground);
                 if (a.shortcutToken != null) o.put("shortcut_token", a.shortcutToken);
                 o.put("proxy_home", a.proxyHome);
                 o.put("proxy_outside", a.proxyOutside);
@@ -63,6 +64,7 @@ final class AccountJsonCodec {
                 Account a = new Account(o.getLong("id"), o.getString("name"));
                 a.avatar = o.optString("avatar", "m");
                 a.hasImage = o.optBoolean("hasImage", false);
+                a.hasBackground = o.optBoolean("has_background", false);
                 Object token = o.opt("shortcut_token");
                 a.shortcutToken = token instanceof String && !((String) token).isEmpty()
                         ? (String) token : null;

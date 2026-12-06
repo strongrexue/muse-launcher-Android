@@ -191,6 +191,14 @@ public class MainActivity extends AppCompatActivity {
     private TextView updateVersionSub;
     private final TaskBoardStore taskBoard = new TaskBoardStore();
     private boolean taskBoardEnabled;
+    private boolean completionSoundEnabled;
+    /** 完成铃声去重：同一账号同一对话的 completed 事件 15 秒内只响一次 */
+    private final java.util.Map<String, Long> lastCompletionSoundAt = new java.util.HashMap<>();
+    /** 探针口径的任务活跃账号（started 置位 / completed 清除），供后台页保活判定 */
+    private final java.util.Set<Long> probeActiveAccounts = new java.util.HashSet<>();
+    /** 自定义背景层：位于 webContainer 最底层（背景图 + 主题色遮罩），在所有 WebView 之下 */
+    private ImageView backgroundImageView;
+    private View backgroundScrimView;
     private boolean showingTaskTab;
     private boolean taskListDirty = true;
     private View railTaskWrap;
@@ -263,6 +271,7 @@ public class MainActivity extends AppCompatActivity {
         if (inBackground && !isFinishing() && !isDestroyed()) {
             AvatarStore.trimMemory();
             AvatarTile.trimMemory();
+            BackgroundStore.trimMemory();
             evictInactiveWebViews(true);
         }
     };
@@ -467,6 +476,8 @@ public class MainActivity extends AppCompatActivity {
         btnFullscreen.setOnClickListener(v -> enterFullscreen());
         setupBackToMuseButton();
         taskBoardEnabled = store.isTaskBoardEnabled();
+        completionSoundEnabled = store.isCompletionSoundEnabled();
+        setupBackgroundLayer();
         railTaskWrap = findViewById(R.id.railTaskWrap);
         btnRailTasks = findViewById(R.id.btnRailTasks);
         railTaskBadge = findViewById(R.id.railTaskBadge);
@@ -770,6 +781,7 @@ public class MainActivity extends AppCompatActivity {
                 dark ? AppCompatDelegate.MODE_NIGHT_YES : AppCompatDelegate.MODE_NIGHT_NO);
         applyThemeToNativeUi();
         syncThemeToAllWebViews();
+        refreshBackgroundLayer();
         if (showToast) {
             toast(getString(dark ? R.string.toast_theme_dark : R.string.toast_theme_light));
         }
@@ -932,6 +944,32 @@ public class MainActivity extends AppCompatActivity {
             });
         }
 
+        // 任务完成提示音（默认开启）
+        TextView gsSoundSub = content.findViewById(R.id.gsSoundSub);
+        TextView gsBtnSound = content.findViewById(R.id.gsBtnSound);
+        Runnable refreshSoundCard = () -> {
+            Context cardCtx = themedContext();
+            if (gsSoundSub != null) {
+                gsSoundSub.setText(completionSoundEnabled
+                        ? R.string.gs_sound_sub_on : R.string.gs_sound_sub_off);
+            }
+            if (gsBtnSound != null) {
+                gsBtnSound.setText(completionSoundEnabled
+                        ? R.string.gs_state_on : R.string.gs_state_off);
+                gsBtnSound.setBackground(ContextCompat.getDrawable(cardCtx,
+                        completionSoundEnabled ? R.drawable.bg_blue_btn : R.drawable.bg_editbtn));
+                gsBtnSound.setTextColor(completionSoundEnabled ? 0xFFFFFFFF
+                        : ContextCompat.getColor(cardCtx, R.color.btn_gray_text));
+            }
+        };
+        refreshSoundCard.run();
+        if (gsBtnSound != null) {
+            gsBtnSound.setOnClickListener(v -> {
+                setCompletionSoundEnabled(!completionSoundEnabled);
+                refreshSoundCard.run();
+            });
+        }
+
         // 同步下载目录
         String treeUri = store.getDownloadTreeUri();
         boolean hasCustomDir = treeUri != null && !treeUri.isEmpty();
@@ -981,7 +1019,10 @@ public class MainActivity extends AppCompatActivity {
 
     private boolean shouldKeepInactiveWebViewAlive(long accountId) {
         return autoApproveLevel >= AutoApproveHelper.LEVEL_MULTI_ACCOUNT
-                || (taskBoardEnabled && taskBoard.hasRunningTask(accountId));
+                || (taskBoardEnabled && taskBoard.hasRunningTask(accountId))
+                // 只开铃声不开面板时任务面板存储是空的，改用探针事件维护的活跃集合保活，
+                // 否则后台页被 onPause 后探针轮询停摆，完成事件要等切回去才补响
+                || (completionSoundEnabled && probeActiveAccounts.contains(accountId));
     }
 
     private void setAutoApproveLevel(int level) {
@@ -1060,7 +1101,7 @@ public class MainActivity extends AppCompatActivity {
             showingTaskTab = false;
             taskBoard.clearAll();
         }
-        String js = TaskProbeHelper.buildSyncScript(enabled);
+        String js = TaskProbeHelper.buildSyncScript(isProbeEnabled());
         for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
             long accId = en.getKey();
             WebView wv = en.getValue();
@@ -1077,6 +1118,93 @@ public class MainActivity extends AppCompatActivity {
         renderTaskBoard();
         refreshGlobalSettingsBadgeUi();
         toast(getString(enabled ? R.string.toast_task_board_on : R.string.toast_task_board_off));
+    }
+
+    /** 任务探针的启用条件：任务面板与完成铃声共用同一套完成事件，任一开启即注入 */
+    private boolean isProbeEnabled() {
+        return taskBoardEnabled || completionSoundEnabled;
+    }
+
+    private void setCompletionSoundEnabled(boolean enabled) {
+        if (completionSoundEnabled == enabled) return;
+        completionSoundEnabled = enabled;
+        store.setCompletionSoundEnabled(enabled);
+        String js = TaskProbeHelper.buildSyncScript(isProbeEnabled());
+        for (Map.Entry<Long, WebView> en : webViews.snapshot().entrySet()) {
+            WebView wv = en.getValue();
+            if (wv == null) continue;
+            if (wv.getUrl() == null || MuseUrlHelper.isMusePage(wv.getUrl())) {
+                wv.evaluateJavascript(js, null);
+            }
+        }
+        toast(getString(enabled ? R.string.toast_sound_on : R.string.toast_sound_off));
+    }
+
+    /** 完成事件到达时响铃（与任务面板是否开启无关，后台账号同样响）；同对话短时重复事件去重 */
+    private void maybePlayCompletionSound(long accountId, String chatUrl) {
+        if (!completionSoundEnabled) return;
+        String key = accountId + "|" + (chatUrl != null ? chatUrl : "");
+        long now = System.currentTimeMillis();
+        Long last = lastCompletionSoundAt.get(key);
+        if (last != null && now - last < 15_000L) return;
+        lastCompletionSoundAt.put(key, now);
+        CompletionSoundPlayer.play(this);
+    }
+
+    /** 在 webContainer 最底层铺背景图层（图 + 主题色遮罩），WebView 后续 addView 都在其上 */
+    private void setupBackgroundLayer() {
+        if (webContainer == null) return;
+        backgroundImageView = new ImageView(this);
+        backgroundImageView.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        backgroundImageView.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        backgroundImageView.setVisibility(View.GONE);
+        backgroundScrimView = new View(this);
+        backgroundScrimView.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        backgroundScrimView.setVisibility(View.GONE);
+        webContainer.addView(backgroundImageView, 0);
+        webContainer.addView(backgroundScrimView, 1);
+    }
+
+    /**
+     * 按当前账号刷新背景层：有自定义背景时显示图片 + 主题色半透明遮罩，
+     * 并把当前 WebView 底色设透明（页面侧透明样式由 onPageFinished 注入）；
+     * 无背景时隐藏图层并恢复 WebView 底色。切换账号 / 主题 / 配置保存后调用。
+     */
+    private void refreshBackgroundLayer() {
+        if (backgroundImageView == null || backgroundScrimView == null) return;
+        Account cur = store != null ? store.findById(store.getCurrentId()) : null;
+        WebView wv = currentWebView;
+        android.graphics.Bitmap bmp = null;
+        if (cur != null && cur.hasBackground && wv != null) {
+            bmp = BackgroundStore.load(this, cur.id);
+        }
+        if (bmp != null && wv != null) {
+            backgroundImageView.setImageBitmap(bmp);
+            backgroundImageView.setVisibility(View.VISIBLE);
+            int scrim = androidx.core.graphics.ColorUtils.setAlphaComponent(
+                    ContextCompat.getColor(themedContext(), R.color.chat_bg),
+                    BackgroundHelper.SCRIM_ALPHA);
+            backgroundScrimView.setBackgroundColor(scrim);
+            backgroundScrimView.setVisibility(View.VISIBLE);
+            wv.setBackgroundColor(Color.TRANSPARENT);
+            String url = wv.getUrl();
+            if (url == null || MuseUrlHelper.isMusePage(url)) {
+                wv.evaluateJavascript(BackgroundHelper.buildApplyScript(), null);
+            }
+        } else {
+            backgroundImageView.setVisibility(View.GONE);
+            backgroundImageView.setImageBitmap(null);
+            backgroundScrimView.setVisibility(View.GONE);
+            if (wv != null) {
+                wv.setBackgroundColor(ContextCompat.getColor(themedContext(), R.color.chat_bg));
+                String url = wv.getUrl();
+                if (url == null || MuseUrlHelper.isMusePage(url)) {
+                    wv.evaluateJavascript(BackgroundHelper.buildRemoveScript(), null);
+                }
+            }
+        }
     }
 
     private void refreshGlobalSettingsBadgeUi() {
@@ -1515,8 +1643,11 @@ public class MainActivity extends AppCompatActivity {
                     if (autoApproveLevel > AutoApproveHelper.LEVEL_OFF) {
                         view.evaluateJavascript(AutoApproveHelper.buildSyncScript(autoApproveLevel), null);
                     }
-                    if (taskBoardEnabled) {
+                    if (isProbeEnabled()) {
                         view.evaluateJavascript(TaskProbeHelper.buildStartScript(), null);
+                    }
+                    if (a.hasBackground) {
+                        view.evaluateJavascript(BackgroundHelper.buildApplyScript(), null);
                     }
                 }
                 view.evaluateJavascript(MediaDownloadHelper.buildRevokeObjectUrlGuardScript(), null);
@@ -1984,8 +2115,12 @@ public class MainActivity extends AppCompatActivity {
             resolveCurrentAccountProxy();
             // 头像图片可能已更新，失效该账号的内存缓存再重渲染
             long changedId = data != null ? data.getLongExtra("account_id", -1) : -1;
-            if (changedId >= 0) AvatarStore.evict(changedId);
+            if (changedId >= 0) {
+                AvatarStore.evict(changedId);
+                BackgroundStore.evict(changedId);
+            }
             renderAccounts();
+            refreshBackgroundLayer();
             // CK 导入成功回流：自动切到该账号（switchTo 会应用它自己的代理并关抽屉）
             // 并刷新页面，让刚写入的登录态立刻生效、肉眼可见
             boolean cookieImported = data != null
@@ -2070,6 +2205,7 @@ public class MainActivity extends AppCompatActivity {
         if (ResourcePolicy.shouldTrimBitmapCache(level)) {
             AvatarStore.trimMemory();
             AvatarTile.trimMemory();
+            BackgroundStore.trimMemory();
         }
         if (ResourcePolicy.shouldEvictInactiveWebViewsImmediately(level)) {
             cancelDelayedEviction();
@@ -2519,12 +2655,21 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public void onTaskEvent(String json) {
-            if (!taskBoardEnabled || json == null || json.length() > 16_384) return;
+            if ((!taskBoardEnabled && !completionSoundEnabled)
+                    || json == null || json.length() > 16_384) return;
             TaskBoardStore.ParsedTaskEvent ev = TaskBoardStore.parseEventJson(json);
             if (ev == null) return;
             mainHandler.post(() -> {
-                if (isFinishing() || isDestroyed() || !taskBoardEnabled) return;
+                if (isFinishing() || isDestroyed()) return;
                 if (store.findById(accountId) == null) return;
+                if ("started".equals(ev.type)) {
+                    probeActiveAccounts.add(accountId);
+                } else if ("completed".equals(ev.type)) {
+                    probeActiveAccounts.remove(accountId);
+                    // 完成铃声独立于任务面板：后台账号完成同样响（事件来自该账号自己的 WebView）
+                    maybePlayCompletionSound(accountId, ev.url);
+                }
+                if (!taskBoardEnabled) return;
                 WebView wv = webViews.snapshot().get(accountId);
                 if (wv == null) return;
                 String currentUrl = wv.getUrl();
@@ -3618,6 +3763,7 @@ public class MainActivity extends AppCompatActivity {
         hideErrorOverlay();
         resetPageLoadProgress();
         updateBackToMuseButton();
+        refreshBackgroundLayer();
 
         if (animate) showSplashFor(a);
         drawerLayout.closeDrawer(drawerContent);
@@ -3674,11 +3820,13 @@ public class MainActivity extends AppCompatActivity {
             webLoaded.remove((int) id);
             destroyWebView(wv);
         }
-        // 同步清理：头像图片文件 + 桌面上残留的快捷方式（置灰失效）
+        // 同步清理：头像图片文件 + 背景图文件 + 桌面上残留的快捷方式（置灰失效）
         AvatarStore.clear(this, id);
+        BackgroundStore.clear(this, id);
         ShortcutsHelper.disable(this, id);
         editId = -1;
         confirmDelId = -1;
+        probeActiveAccounts.remove(id);
         taskBoard.removeByAccount(id);
         renderTaskBoard();
         renderAccounts();

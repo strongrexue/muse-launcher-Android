@@ -79,6 +79,20 @@ public class AccountConfigActivity extends AppCompatActivity {
 
     private ActivityResultLauncher<String[]> pickImage;
 
+    /** 背景图草稿：与头像同一套路（仅驻内存，保存才写盘），独立线程与代次防串扰 */
+    private byte[] pendingBgJpeg;
+    private Bitmap pendingBgPreview;
+    private boolean pendingBgClear;
+    private Uri bgImportingUri;
+    private Thread bgThread;
+    private int bgGeneration;
+    private boolean bgImporting;
+    private android.widget.ImageView bgPreview;
+    private TextView bgStatus;
+    private TextView bgClearBtn;
+
+    private ActivityResultLauncher<String[]> pickBackground;
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Runnable timeoutRunnable;
     private WebView testWebView;
@@ -145,6 +159,23 @@ public class AccountConfigActivity extends AppCompatActivity {
         });
         findViewById(R.id.cfgShortcut).setOnClickListener(v -> createShortcut());
 
+        // 背景图：系统文件选择器（仅位图），解码缩放后仅存草稿，保存时才写盘
+        bgPreview = findViewById(R.id.cfgBgPreview);
+        bgStatus = findViewById(R.id.cfgBgStatus);
+        bgClearBtn = findViewById(R.id.cfgBgClear);
+        pickBackground = registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
+            if (uri != null) onBackgroundPicked(uri);
+        });
+        findViewById(R.id.cfgBgPick).setOnClickListener(v ->
+                pickBackground.launch(new String[]{"image/*"}));
+        bgClearBtn.setOnClickListener(v -> {
+            cancelBgImport();
+            pendingBgJpeg = null;
+            pendingBgPreview = null;
+            pendingBgClear = true;
+            updateBgCard();
+        });
+
         avatarInput.setText(account.avatar);
         nameInput.setText(account.name);
         proxyHomeInput.setText(account.proxyHome);
@@ -159,8 +190,15 @@ public class AccountConfigActivity extends AppCompatActivity {
             pendingClear = savedInstanceState.getBoolean("avatar_clear");
             String uri = savedInstanceState.getString("avatar_import_uri");
             if (uri != null) avatarInput.post(() -> onImagePicked(Uri.parse(uri)));
+            pendingBgJpeg = savedInstanceState.getByteArray("bg_jpeg");
+            pendingBgPreview = pendingBgJpeg != null
+                    ? BitmapFactory.decodeByteArray(pendingBgJpeg, 0, pendingBgJpeg.length) : null;
+            pendingBgClear = savedInstanceState.getBoolean("bg_clear");
+            String bgUri = savedInstanceState.getString("bg_import_uri");
+            if (bgUri != null) bgStatus.post(() -> onBackgroundPicked(Uri.parse(bgUri)));
         }
         updateTile();
+        updateBgCard();
         avatarInput.addTextChangedListener(new TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {
@@ -226,12 +264,16 @@ public class AccountConfigActivity extends AppCompatActivity {
         state.putByteArray("avatar_png", pendingPng);
         state.putBoolean("avatar_clear", pendingClear);
         if (importingUri != null) state.putString("avatar_import_uri", importingUri.toString());
+        state.putByteArray("bg_jpeg", pendingBgJpeg);
+        state.putBoolean("bg_clear", pendingBgClear);
+        if (bgImportingUri != null) state.putString("bg_import_uri", bgImportingUri.toString());
         super.onSaveInstanceState(state);
     }
 
     @Override
     protected void onDestroy() {
         cancelImageImport();
+        cancelBgImport();
         if (testWebView != null) {
             testWebView.destroy();
             testWebView = null;
@@ -301,16 +343,72 @@ public class AccountConfigActivity extends AppCompatActivity {
         updateSaveButtons();
     }
 
+    /** 背景卡片预览：新选草稿优先，其次已保存的背景图；都没有时整卡只剩说明与选择按钮 */
+    private void updateBgCard() {
+        Bitmap bmp = pendingBgPreview;
+        if (bmp == null && !pendingBgClear && account.hasBackground) {
+            bmp = BackgroundStore.load(this, account.id);
+        }
+        if (bgPreview != null) {
+            bgPreview.setImageBitmap(bmp);
+            bgPreview.setVisibility(bmp != null ? View.VISIBLE : View.GONE);
+        }
+        boolean hasBg = bmp != null;
+        if (bgStatus != null) bgStatus.setVisibility(hasBg ? View.VISIBLE : View.GONE);
+        if (bgClearBtn != null) bgClearBtn.setVisibility(hasBg ? View.VISIBLE : View.GONE);
+    }
+
+    /** 背景解码在子线程进行，结果按代次发布（与头像导入同一防串扰套路） */
+    private void onBackgroundPicked(Uri uri) {
+        cancelBgImport();
+        bgImporting = true;
+        bgImportingUri = uri;
+        int generation = bgGeneration;
+        updateSaveButtons();
+        bgThread = new Thread(() -> {
+            byte[] jpeg = BackgroundStore.readAndConvert(getApplicationContext(), uri);
+            Bitmap preview = jpeg != null
+                    ? BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length) : null;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || generation != bgGeneration) return;
+                bgImporting = false;
+                bgImportingUri = null;
+                bgThread = null;
+                updateSaveButtons();
+                if (preview == null) {
+                    Toast.makeText(this, R.string.toast_background_invalid,
+                            Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                pendingBgJpeg = jpeg;
+                pendingBgPreview = preview;
+                pendingBgClear = false;
+                updateBgCard();
+            });
+        }, "background-convert");
+        bgThread.start();
+    }
+
+    private void cancelBgImport() {
+        bgGeneration++;
+        if (bgThread != null) bgThread.interrupt();
+        bgThread = null;
+        bgImportingUri = null;
+        bgImporting = false;
+        updateSaveButtons();
+    }
+
     private void updateSaveButtons() {
         View save = findViewById(R.id.cfgSave);
         View shortcut = findViewById(R.id.cfgShortcut);
-        if (save != null) save.setEnabled(!importing);
-        if (shortcut != null) shortcut.setEnabled(!importing);
+        boolean busy = importing || bgImporting;
+        if (save != null) save.setEnabled(!busy);
+        if (shortcut != null) shortcut.setEnabled(!busy);
     }
 
     /** 创建桌面快捷方式：若有未保存的名称/头像草稿则先自动保存，确保桌面图标与当前预览一致 */
     private void createShortcut() {
-        if (importing) return;
+        if (importing || bgImporting) return;
         if (hasUnsavedChanges()) {
             if (!persist()) return;
         } else if (!refreshAccount()) {
@@ -332,6 +430,7 @@ public class AccountConfigActivity extends AppCompatActivity {
 
     private boolean hasUnsavedChanges() {
         if (pendingPng != null || pendingClear) return true;
+        if (pendingBgJpeg != null || pendingBgClear) return true;
         if (account == null) return false;
         String avatar = AvatarTile.normalize(avatarInput.getText().toString());
         if (!TextUtils.equals(avatar, account.avatar)) return true;
@@ -379,7 +478,7 @@ public class AccountConfigActivity extends AppCompatActivity {
 
     /** 图片先原子写入，元数据失败时恢复旧图片；只有两者成功才清除草稿。 */
     private boolean persist() {
-        if (importing || !refreshAccount()) return false;
+        if (importing || bgImporting || !refreshAccount()) return false;
         byte[] previousImage = null;
         if (pendingPng != null) {
             previousImage = AvatarStore.savedBytes(this, account.id);
@@ -391,6 +490,18 @@ public class AccountConfigActivity extends AppCompatActivity {
             account.hasImage = true;
         } else if (pendingClear) {
             account.hasImage = false;
+        }
+        byte[] previousBg = null;
+        if (pendingBgJpeg != null) {
+            previousBg = BackgroundStore.savedBytes(this, account.id);
+            if (account.hasBackground && previousBg == null
+                    || !BackgroundStore.persist(this, account.id, pendingBgJpeg)) {
+                Toast.makeText(this, R.string.toast_background_save_failed, Toast.LENGTH_SHORT).show();
+                return false;
+            }
+            account.hasBackground = true;
+        } else if (pendingBgClear) {
+            account.hasBackground = false;
         }
         account.avatar = AvatarTile.normalize(avatarInput.getText().toString());
         String name = nameInput.getText().toString().trim();
@@ -413,17 +524,26 @@ public class AccountConfigActivity extends AppCompatActivity {
                 if (previousImage != null) AvatarStore.persist(this, account.id, previousImage);
                 else AvatarStore.clear(this, account.id);
             }
+            if (pendingBgJpeg != null) {
+                if (previousBg != null) BackgroundStore.persist(this, account.id, previousBg);
+                else BackgroundStore.clear(this, account.id);
+            }
             Toast.makeText(this, R.string.toast_config_save_failed, Toast.LENGTH_SHORT).show();
             refreshAccount();
             return false;
         }
         if (pendingClear) AvatarStore.clear(this, account.id);
+        if (pendingBgClear) BackgroundStore.clear(this, account.id);
         pendingPng = null;
         pendingPreview = null;
         pendingClear = false;
+        pendingBgJpeg = null;
+        pendingBgPreview = null;
+        pendingBgClear = false;
         setResult(RESULT_OK, new Intent().putExtra("account_id", account.id));
         ShortcutsHelper.refresh(this, account, AvatarStore.shortcutIcon(this, account));
         updateTile();
+        updateBgCard();
         return true;
     }
 
