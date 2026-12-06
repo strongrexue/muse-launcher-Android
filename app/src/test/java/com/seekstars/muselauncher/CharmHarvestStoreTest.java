@@ -254,6 +254,153 @@ public class CharmHarvestStoreTest {
         assertTrue(CharmHarvestStore.playableUrls(null).isEmpty());
     }
 
+    // ---------- debug19：分槽 / 保优 / 旧格式兼容 ----------
+
+    private static String harvestJson2(String name, String status, String videoSrc,
+                                       String imageSrc, String poster, String candidatesJson) {
+        return "{\"__museCharm\":true,\"kind\":\"harvest\","
+                + "\"name\":\"" + name + "\",\"statusText\":\"" + status + "\","
+                + "\"videoSrc\":\"" + videoSrc + "\",\"imageSrc\":\"" + imageSrc + "\","
+                + "\"poster\":\"" + poster + "\","
+                + "\"candidates\":" + candidatesJson + ",\"nativeCard\":true,"
+                + "\"url\":\"https://muse.ai/\"}";
+    }
+
+    @Test
+    public void parseHarvest_imageSrcAndCandidateCap6() {
+        CharmHarvestStore.ParsedHarvest ev = CharmHarvestStore.parseHarvestJson(
+                harvestJson2("PMO", "空闲中", "blob:https://muse.ai/v",
+                        "https://muse.ai/images/avatars/hatch.jpg", "",
+                        "[\"https://cdn/1.mp4\",\"https://cdn/2.mp4\",\"https://cdn/3.mp4\","
+                                + "\"https://cdn/4.mp4\",\"https://cdn/5.mp4\",\"https://cdn/6.mp4\","
+                                + "\"https://cdn/7.mp4\"]"));
+        assertNotNull(ev);
+        assertEquals("https://muse.ai/images/avatars/hatch.jpg", ev.imageSrc);
+        assertEquals(6, ev.candidates.size());
+        // 旧消息没有 imageSrc 字段 → 解析为空串不报错
+        CharmHarvestStore.ParsedHarvest old = CharmHarvestStore.parseHarvestJson(
+                harvestJson("PMO", "空闲中", "https://cdn/x.mp4", "", "[]"));
+        assertNotNull(old);
+        assertEquals("", old.imageSrc);
+    }
+
+    @Test
+    public void report_slotsVideoBlobAndImageSeparately() {
+        CharmHarvestStore store = new CharmHarvestStore(new FakeKv());
+        store.reportHarvest(1L, CharmHarvestStore.parseHarvestJson(
+                harvestJson2("PMO", "空闲中", "blob:https://muse.ai/v1",
+                        "https://muse.ai/images/avatars/hatch.jpg",
+                        "https://cdn/poster.jpg", "[]")), 1L);
+        CharmHarvestStore.MediaEntry e = store.load(1L).byStatus.get("空闲中");
+        assertNotNull(e);
+        assertEquals("", e.video); // blob 不进 video 槽
+        assertEquals("blob:https://muse.ai/v1", e.blobRef);
+        assertEquals("https://muse.ai/images/avatars/hatch.jpg", e.image);
+        assertEquals("https://cdn/poster.jpg", e.poster);
+    }
+
+    @Test
+    public void report_preservesHttpVideoAndImageAgainstLaterBlobSnapshots() {
+        CharmHarvestStore store = new CharmHarvestStore(new FakeKv());
+        // 先采到 https 图（IMG）+ blob 视频
+        store.reportHarvest(1L, CharmHarvestStore.parseHarvestJson(
+                harvestJson2("PMO", "空闲中", "blob:https://muse.ai/v1",
+                        "https://muse.ai/images/avatars/hatch.jpg", "", "[]")), 1L);
+        // 后续快照 video 换成新 blob、image 为空 → 图保留、blobRef 更新
+        store.reportHarvest(1L, CharmHarvestStore.parseHarvestJson(
+                harvestJson2("PMO", "空闲中", "blob:https://muse.ai/v2", "", "", "[]")), 2L);
+        CharmHarvestStore.MediaEntry e = store.load(1L).byStatus.get("空闲中");
+        assertEquals("https://muse.ai/images/avatars/hatch.jpg", e.image);
+        assertEquals("blob:https://muse.ai/v2", e.blobRef);
+
+        // https video 到手后，后续 blob 快照不得冲掉 video 槽
+        store.reportHarvest(1L, CharmHarvestStore.parseHarvestJson(
+                harvestJson2("PMO", "努力工作中", "https://cdn/work.mp4", "", "", "[]")), 3L);
+        store.reportHarvest(1L, CharmHarvestStore.parseHarvestJson(
+                harvestJson2("PMO", "努力工作中", "blob:https://muse.ai/v3", "", "", "[]")), 4L);
+        CharmHarvestStore.MediaEntry w = store.load(1L).byStatus.get("努力工作中");
+        assertEquals("https://cdn/work.mp4", w.video);
+        assertEquals("https://cdn/work.mp4", w.src);
+        assertEquals("blob:https://muse.ai/v3", w.blobRef);
+    }
+
+    @Test
+    public void load_legacySrcFieldClassifiedIntoSlots() {
+        FakeKv kv = new FakeKv();
+        kv.putString(CharmHarvestStore.keyFor(9L),
+                "{\"name\":\"PMO\",\"updatedAt\":5,\"byStatus\":{"
+                        + "\"空闲中\":{\"src\":\"https://muse.ai/images/avatars/hatch.jpg\","
+                        + "\"poster\":\"\",\"candidates\":[]},"
+                        + "\"努力工作中\":{\"src\":\"https://cdn/work.mp4\","
+                        + "\"poster\":\"\",\"candidates\":[]},"
+                        + "\"思考中\":{\"src\":\"blob:https://muse.ai/old\","
+                        + "\"poster\":\"\",\"candidates\":[]}}}");
+        CharmHarvestStore.Harvest h = new CharmHarvestStore(kv).load(9L);
+        assertNotNull(h);
+        assertEquals("https://muse.ai/images/avatars/hatch.jpg",
+                h.byStatus.get("空闲中").image);
+        assertEquals("", h.byStatus.get("空闲中").video);
+        assertEquals("https://cdn/work.mp4", h.byStatus.get("努力工作中").video);
+        assertEquals("blob:https://muse.ai/old", h.byStatus.get("思考中").blobRef);
+        assertEquals("", h.byStatus.get("思考中").video);
+    }
+
+    @Test
+    public void needsBlobFetch_truthTable() {
+        // 只有 blobRef、无 http 视频/候选、无本地文件 → 需要
+        assertTrue(CharmHarvestStore.needsBlobFetch(new CharmHarvestStore.MediaEntry(
+                "", "blob:https://muse.ai/v", "", "", null, "")));
+        // 已有 http 候选 → 不需要
+        assertFalse(CharmHarvestStore.needsBlobFetch(new CharmHarvestStore.MediaEntry(
+                "", "blob:https://muse.ai/v", "", "",
+                Arrays.asList("https://cdn/c.mp4"), "")));
+        // 已有 http video → 不需要
+        assertFalse(CharmHarvestStore.needsBlobFetch(new CharmHarvestStore.MediaEntry(
+                "https://cdn/v.mp4", "blob:https://muse.ai/v", "", "", null, "")));
+        // 已落盘 → 不需要
+        assertFalse(CharmHarvestStore.needsBlobFetch(new CharmHarvestStore.MediaEntry(
+                "", "blob:https://muse.ai/v", "", "", null, "/data/charm/空闲中.mp4")));
+        // 无 blobRef / null → 不需要
+        assertFalse(CharmHarvestStore.needsBlobFetch(new CharmHarvestStore.MediaEntry(
+                "", "", "", "", null, "")));
+        assertFalse(CharmHarvestStore.needsBlobFetch(null));
+    }
+
+    @Test
+    public void setLocalPath_roundTripAndRejectsUnknownStatus() {
+        CharmHarvestStore store = new CharmHarvestStore(new FakeKv());
+        store.reportHarvest(2L, CharmHarvestStore.parseHarvestJson(
+                harvestJson2("PMO", "空闲中", "blob:https://muse.ai/v", "", "", "[]")), 1L);
+        assertTrue(store.setLocalPath(2L, "空闲中", "/data/charm/1/空闲中.mp4"));
+        CharmHarvestStore.MediaEntry e = store.load(2L).byStatus.get("空闲中");
+        assertEquals("/data/charm/1/空闲中.mp4", e.localPath);
+        // localPath 跨后续采集上报保留
+        store.reportHarvest(2L, CharmHarvestStore.parseHarvestJson(
+                harvestJson2("PMO", "空闲中", "blob:https://muse.ai/v2", "", "", "[]")), 2L);
+        assertEquals("/data/charm/1/空闲中.mp4",
+                store.load(2L).byStatus.get("空闲中").localPath);
+        assertFalse(store.setLocalPath(2L, "不存在的状态", "/x.mp4"));
+        assertFalse(store.setLocalPath(2L, "空闲中", ""));
+        assertFalse(store.setLocalPath(404L, "空闲中", "/x.mp4"));
+    }
+
+    @Test
+    public void pickStillImage_prefersPosterThenImageAcrossEntries() {
+        Map<String, CharmHarvestStore.MediaEntry> map = new HashMap<>();
+        map.put("空闲中", new CharmHarvestStore.MediaEntry(
+                "", "blob:https://muse.ai/v", "https://cdn/idle.png", "", null, ""));
+        map.put("努力工作中", new CharmHarvestStore.MediaEntry(
+                "", "", "", "https://cdn/work.jpg", null, ""));
+        CharmHarvestStore.Harvest h = new CharmHarvestStore.Harvest("PMO", map, 0L);
+        // 首选条目（空闲）无 poster → 用自己的 image
+        assertEquals("https://cdn/idle.png",
+                CharmHarvestStore.pickStillImage(h, CharmHarvestStore.pickIdle(h)));
+        // 首选条目（工作）有 poster → 用 poster
+        assertEquals("https://cdn/work.jpg",
+                CharmHarvestStore.pickStillImage(h, CharmHarvestStore.pickWorking(h)));
+        assertTrue(CharmHarvestStore.hasUsableMedia(h));
+    }
+
     @Test
     public void pickPosterAndHasUsableMedia() {
         Map<String, CharmHarvestStore.MediaEntry> map = new HashMap<>();

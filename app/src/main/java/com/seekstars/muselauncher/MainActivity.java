@@ -94,7 +94,10 @@ import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
+import org.json.JSONObject;
+
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.util.ArrayList;
@@ -255,6 +258,9 @@ public class MainActivity extends AppCompatActivity {
     private CharmHarvestStore charmStore;
     private ThreadStatusCardView threadStatusCardView;
     private final Map<Long, CharmHarvestStore.ParsedActivity> threadActivityByAccount = new HashMap<>();
+    /** debug19：blob 字节回传组装器 + 每（账号|状态）最近一次请求时刻（60 秒冷却防重复触发） */
+    private final CharmBlobAssembler charmBlobAssembler = new CharmBlobAssembler();
+    private final Map<String, Long> charmBlobRequestedAt = new HashMap<>();
     private boolean taskBoardEnabled;
     private boolean completionSoundEnabled;
     /** 完成铃声去重：同一账号同一对话的 completed 事件 15 秒内只响一次 */
@@ -4284,9 +4290,13 @@ public class MainActivity extends AppCompatActivity {
      * 悬浮状态卡显隐/内容总判定（幂等，媒体去重在 View 内）：
      * 当前页是真实旁聊（/thread/<id>，排除 new）+ 该页活动报告已到且与
      * 当前 thread 对得上且页面没有原生卡 + 该账号有采集数据（助手名 +
-     * 任一可用媒体：远程视频/poster 或本地头像）才显示；其余一律隐藏。
+     * 任一可用媒体）才显示；其余一律隐藏。
      * working 时状态文案优先用任务胶囊文本，其次采集到的工作状态文本；
      * 媒体按 working/idle 从采集映射里挑，对侧缺失时互为兜底。
+     * 媒体链（debug19）：localPath 落盘文件 → http(s) video → candidates
+     * 逐个 → poster/image 远程图 → 账号本地头像 → 隐藏。
+     * DIAG 下每次刷新打一行 CharmCard 日志（reason/media/status），
+     * 便于真机判读卡为什么没出、用了哪路媒体。
      */
     private void refreshThreadStatusCard() {
         ThreadStatusCardView card = threadStatusCardView;
@@ -4296,16 +4306,24 @@ public class MainActivity extends AppCompatActivity {
         String tid = url != null ? MuseUrlHelper.threadId(url) : null;
         if (cur == null || tid == null || "new".equals(tid)) {
             card.hideCard();
+            logCharmCardDiag("hide", "not-thread", "none", "");
             return;
         }
         CharmHarvestStore.ParsedActivity act = threadActivityByAccount.get(cur.id);
-        if (act == null || !tid.equals(MuseUrlHelper.threadId(act.url)) || act.nativeCard) {
+        if (act == null || !tid.equals(MuseUrlHelper.threadId(act.url))) {
             card.hideCard();
+            logCharmCardDiag("hide", "no-activity", "none", "");
+            return;
+        }
+        if (act.nativeCard) {
+            card.hideCard();
+            logCharmCardDiag("hide", "native-card", "none", "");
             return;
         }
         CharmHarvestStore.Harvest harvest = charmStore.load(cur.id);
         if (harvest == null || harvest.name.isEmpty()) {
             card.hideCard();
+            logCharmCardDiag("hide", "no-harvest", "none", "");
             return;
         }
         boolean working = act.working;
@@ -4318,14 +4336,6 @@ public class MainActivity extends AppCompatActivity {
                     : CharmHarvestStore.pickWorking(harvest);
         }
         if (picked == null) picked = CharmHarvestStore.pickAny(harvest);
-        List<String> videoUrls = CharmHarvestStore.playableUrls(
-                picked != null ? picked.entry : null);
-        String poster = CharmHarvestStore.pickPoster(harvest, picked);
-        Bitmap localAvatar = AvatarStore.load(this, cur.id);
-        if (videoUrls.isEmpty() && poster == null && localAvatar == null) {
-            card.hideCard();
-            return;
-        }
         String statusText;
         if (working) {
             if (!act.taskText.isEmpty()) {
@@ -4340,8 +4350,100 @@ public class MainActivity extends AppCompatActivity {
             statusText = idlePick != null && !idlePick.statusText.isEmpty()
                     ? idlePick.statusText : "空闲中";
         }
+        // 媒体链逐级判定（mediaKind 供 DIAG 日志标明最终命中的一路）
+        CharmHarvestStore.MediaEntry entry = picked != null ? picked.entry : null;
+        String localPath = null;
+        String mediaKind = "none";
+        if (entry != null && !entry.localPath.isEmpty()) {
+            File f = new File(entry.localPath);
+            if (f.isFile() && f.length() > 0) {
+                localPath = entry.localPath;
+                mediaKind = "local";
+            }
+        }
+        List<String> videoUrls = CharmHarvestStore.playableUrls(entry);
+        if ("none".equals(mediaKind) && !videoUrls.isEmpty()) {
+            mediaKind = entry != null && !entry.video.isEmpty()
+                    && entry.video.equals(videoUrls.get(0)) ? "https" : "cand";
+        }
+        String still = CharmHarvestStore.pickStillImage(harvest, picked);
+        if ("none".equals(mediaKind) && still != null) mediaKind = "image";
+        Bitmap localAvatar = AvatarStore.load(this, cur.id);
+        if ("none".equals(mediaKind) && localAvatar != null) mediaKind = "avatar";
+        if (localPath == null && videoUrls.isEmpty() && still == null && localAvatar == null) {
+            card.hideCard();
+            logCharmCardDiag("hide", "no-media", "none", statusText);
+            return;
+        }
         card.showCard(new ThreadStatusCardView.Model(
-                harvest.name, statusText, videoUrls, poster, localAvatar, darkTheme));
+                harvest.name, statusText, videoUrls, still, localAvatar, darkTheme,
+                localPath));
+        logCharmCardDiag("show", "ok", mediaKind, statusText);
+    }
+
+    private static void logCharmCardDiag(String action, String reason, String media,
+                                         String status) {
+        if (BuildConfig.DIAG) {
+            DiagLog.log("CharmCard", "card " + action + " reason=" + reason
+                    + " media=" + media + " status=" + status);
+        }
+    }
+
+    /**
+     * blob 字节回传触发判定（主线程调用）：该状态只有 blobRef、无任何
+     * http(s) 视频/候选、本地无落盘文件时，请页面把 blob 字节回传。
+     * 同一（账号|状态）60 秒冷却，避免每次采集上报都重复请求——页面侧
+     * 本身也按 blobRef 去重（只传一次），这里是第二道闸。
+     */
+    private void maybeRequestCharmBlob(long accountId, String statusText) {
+        if (statusText == null || statusText.isEmpty() || charmStore == null) return;
+        CharmHarvestStore.Harvest h = charmStore.load(accountId);
+        if (h == null) return;
+        if (!CharmHarvestStore.needsBlobFetch(h.byStatus.get(statusText))) return;
+        String key = accountId + "|" + statusText;
+        long now = System.currentTimeMillis();
+        Long last = charmBlobRequestedAt.get(key);
+        if (last != null && now - last < 60_000L) return;
+        charmBlobRequestedAt.put(key, now);
+        WebView wv = webViews.snapshot().get(accountId);
+        if (wv == null) return;
+        wv.evaluateJavascript(
+                "window.__museCharmHarvest&&window.__museCharmHarvest.requestBlob("
+                        + JSONObject.quote(statusText) + ");", null);
+        if (BuildConfig.DIAG) {
+            DiagLog.log("CharmCard", "blob request acct=" + accountId
+                    + " status=" + statusText);
+        }
+    }
+
+    /** blob 成品落盘：filesDir/charm/<accountId>/<状态>.<ext>，先写 .tmp 再改名，失败清半成品 */
+    private String writeCharmBlobFile(long accountId, CharmBlobAssembler.Assembled done) {
+        File tmp = null;
+        try {
+            File dir = new File(new File(getFilesDir(), "charm"), String.valueOf(accountId));
+            if (!dir.exists() && !dir.mkdirs()) return null;
+            File out = new File(dir, CharmBlobAssembler.fileNameFor(done.status, done.mime));
+            tmp = new File(dir, out.getName() + ".tmp");
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(done.data);
+            }
+            if (tmp.length() != done.data.length) {
+                tmp.delete();
+                return null;
+            }
+            if (out.exists() && !out.delete()) {
+                tmp.delete();
+                return null;
+            }
+            if (!tmp.renameTo(out)) {
+                tmp.delete();
+                return null;
+            }
+            return out.getAbsolutePath();
+        } catch (Exception e) {
+            if (tmp != null) tmp.delete();
+            return null;
+        }
     }
 
     /** MuseCharm 桥：接收采集脚本（onHarvest）与活动观察脚本（onActivity）的只读回传 */
@@ -4362,12 +4464,70 @@ public class MainActivity extends AppCompatActivity {
                 if (store.findById(accountId) == null || charmStore == null) return;
                 charmStore.reportHarvest(accountId, ev, System.currentTimeMillis());
                 if (BuildConfig.DIAG) {
+                    String cand = "-";
+                    if (!ev.candidates.isEmpty()) {
+                        cand = truncateForDiag(ev.candidates.get(0), 80);
+                        if (ev.candidates.size() > 1) {
+                            cand += "," + truncateForDiag(ev.candidates.get(1), 80);
+                        }
+                    }
                     DiagLog.log("CharmCard", "harvest acct=" + accountId
                             + " name=" + ev.name + " status=" + ev.statusText
                             + " src=" + truncateForDiag(ev.videoSrc, 80)
+                            + " img=" + truncateForDiag(ev.imageSrc, 80)
+                            + " poster=" + truncateForDiag(ev.poster, 80)
+                            + " cand=" + cand
                             + " candidates=" + ev.candidates.size());
                 }
+                maybeRequestCharmBlob(accountId, ev.statusText);
                 if (accountId == store.getCurrentId()) refreshThreadStatusCard();
+            });
+        }
+
+        /** blob 回传分片 1/3：开会话（组装器校验 mime/size，非法即不开） */
+        @JavascriptInterface
+        public void onBlobBegin(String json) {
+            if (json == null || json.length() > 4096) return;
+            CharmBlobAssembler.BeginInfo info = CharmBlobAssembler.parseBlobBegin(json);
+            if (info == null) return;
+            charmBlobAssembler.begin(accountId, info, System.currentTimeMillis());
+        }
+
+        /** blob 回传分片 2/3：单片 base64 ≤12KB，整条消息上限 20KB */
+        @JavascriptInterface
+        public void onBlobChunk(String json) {
+            if (json == null || json.length() > 20_480) return;
+            CharmBlobAssembler.ChunkInfo info = CharmBlobAssembler.parseBlobChunk(json);
+            if (info == null) return;
+            charmBlobAssembler.chunk(info);
+        }
+
+        /** blob 回传分片 3/3：组装校验通过 → 后台落盘 → 回填 localPath 并刷新卡 */
+        @JavascriptInterface
+        public void onBlobEnd(String json) {
+            if (json == null || json.length() > 4096) return;
+            CharmBlobAssembler.EndInfo info = CharmBlobAssembler.parseBlobEnd(json);
+            if (info == null) return;
+            CharmBlobAssembler.Assembled done = charmBlobAssembler.end(info);
+            if (done == null) return;
+            downloadExecutor.execute(() -> {
+                String path = writeCharmBlobFile(done.accountId, done);
+                if (path == null) return;
+                mainHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (store == null || store.findById(done.accountId) == null
+                            || charmStore == null) return;
+                    if (charmStore.setLocalPath(done.accountId, done.status, path)) {
+                        if (BuildConfig.DIAG) {
+                            DiagLog.log("CharmCard", "blob saved acct=" + done.accountId
+                                    + " status=" + done.status
+                                    + " bytes=" + done.data.length);
+                        }
+                        if (done.accountId == store.getCurrentId()) {
+                            refreshThreadStatusCard();
+                        }
+                    }
+                });
             });
         }
 

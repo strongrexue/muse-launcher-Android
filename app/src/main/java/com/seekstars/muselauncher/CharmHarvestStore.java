@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -15,24 +16,39 @@ import java.util.TreeMap;
  * 原装状态卡采集数据的按账号存储 + 桥消息解析 + 媒体挑选（纯 Java，可单测）。
  *
  * 数据由 {@link CharmHarvestHelper} 的只读脚本在主会话页采到，经
- * MuseCharm 桥回传：{name, statusText, videoSrc, poster, candidates[]}。
- * 本类按账号落盘（KeyValueStore，键 charm_harvest_<accountId>，JSON 串）：
- * name + byStatus{状态文本 → {src, poster, candidates}} + updatedAt。
- * 同状态再报新值整条覆盖旧值（视频地址会轮换/过期，永远以最新为准）。
+ * MuseCharm 桥回传：{name, statusText, videoSrc, imageSrc, poster,
+ * candidates[]}。本类按账号落盘（KeyValueStore，键 charm_harvest_<accountId>，
+ * JSON 串）：name + byStatus{状态文本 → 条目} + updatedAt。
+ *
+ * 条目结构（debug19 分槽）：{video, blobRef, image, poster, candidates,
+ * localPath}——
+ * - video：http(s) 视频地址（blob: 永远不进此槽，原生层播不了）；
+ * - blobRef：最近一次 blob: 视频地址，供宿主触发字节回传兜底；
+ * - image：IMG 的地址（真机上是可直达的 https 静态图）；
+ * - localPath：blob 字节回传落盘后的本地文件（{@link CharmBlobAssembler}
+ *   组装、MainActivity 写盘后经 setLocalPath 回填）。
+ *
+ * 合并是「保优」而非整条覆盖：新快照 video 为 blob:/空而旧条目有 http(s)
+ * video 时保留旧 video（新 blob 只更新 blobRef）；image/poster/candidates
+ * 同理不被空值覆盖；localPath 跨采集上报保留。
+ *
+ * 旧格式兼容：debug18 及更早落盘的条目只有 {src, poster, candidates}，
+ * 读取时 src 按类型归槽——以 .jpg/.png/.webp 结尾归 image、blob: 归
+ * blobRef、其余归 video。
  *
  * 挑选口径（供 {@link ThreadStatusCardView} 宿主接线）：
  * - 工作中：状态文本含「努力工作」优先，其次含「工作」，再其次任一
  *   非「空闲」条目（多条目时按状态文本字典序取第一，保证确定性）；
  * - 空闲：状态文本含「空闲」的条目；
- * - 可播地址：条目 src 是 http(s) 才算（blob: 在原生层播不了），其次
- *   candidates 里的 http(s) 地址按序试播。
+ * - 媒体链：localPath 文件 → http(s) video → candidates 逐个 →
+ *   poster/image 远程图 → 账号本地头像 → 隐藏。
  */
 public final class CharmHarvestStore {
 
     public static final String PREFS = "charm_harvest";
     private static final String KEY_PREFIX = "charm_harvest_";
     private static final int MAX_STATUSES = 12;
-    private static final int MAX_CANDIDATES = 5;
+    private static final int MAX_CANDIDATES = 6;
 
     private final KeyValueStore prefs;
 
@@ -47,16 +63,38 @@ public final class CharmHarvestStore {
     // ---------- 数据模型 ----------
 
     public static final class MediaEntry {
-        public final String src;
+        /** http(s) 视频地址（blob: 不进此槽） */
+        public final String video;
+        /** 最近一次 blob: 视频地址（字节回传兜底用） */
+        public final String blobRef;
+        /** IMG 的地址（真机为 https 静态图） */
+        public final String image;
         public final String poster;
         public final List<String> candidates;
+        /** blob 字节回传落盘后的本地文件绝对路径（未落盘为空串） */
+        public final String localPath;
+        /** 兼容旧口径：主 src = video 槽 */
+        public final String src;
 
-        public MediaEntry(String src, String poster, List<String> candidates) {
-            this.src = src == null ? "" : src;
+        public MediaEntry(String video, String blobRef, String image, String poster,
+                          List<String> candidates, String localPath) {
+            this.video = video == null ? "" : video;
+            this.blobRef = blobRef == null ? "" : blobRef;
+            this.image = image == null ? "" : image;
             this.poster = poster == null ? "" : poster;
             this.candidates = candidates == null
                     ? Collections.emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(candidates));
+            this.localPath = localPath == null ? "" : localPath;
+            this.src = this.video;
+        }
+
+        /** 旧三参构造：src 按类型归槽（图片后缀→image、blob:→blobRef、其余→video） */
+        public MediaEntry(String src, String poster, List<String> candidates) {
+            this(isBlob(src) || isImageUrl(src) ? "" : (src == null ? "" : src),
+                    isBlob(src) ? src : "",
+                    isImageUrl(src) ? src : "",
+                    poster, candidates, "");
         }
     }
 
@@ -90,16 +128,18 @@ public final class CharmHarvestStore {
         public final String name;
         public final String statusText;
         public final String videoSrc;
+        public final String imageSrc;
         public final String poster;
         public final List<String> candidates;
         public final boolean nativeCard;
         public final String url;
 
-        ParsedHarvest(String name, String statusText, String videoSrc, String poster,
-                      List<String> candidates, boolean nativeCard, String url) {
+        ParsedHarvest(String name, String statusText, String videoSrc, String imageSrc,
+                      String poster, List<String> candidates, boolean nativeCard, String url) {
             this.name = name;
             this.statusText = statusText;
             this.videoSrc = videoSrc;
+            this.imageSrc = imageSrc;
             this.poster = poster;
             this.candidates = candidates;
             this.nativeCard = nativeCard;
@@ -122,6 +162,28 @@ public final class CharmHarvestStore {
         }
     }
 
+    // ---------- 地址分类 ----------
+
+    public static boolean isHttpUrl(String u) {
+        return u != null && (u.startsWith("https://") || u.startsWith("http://"));
+    }
+
+    public static boolean isBlob(String u) {
+        return u != null && u.startsWith("blob:");
+    }
+
+    /** 以 .jpg/.png/.webp 结尾（query/hash 不算）视为图片地址 */
+    public static boolean isImageUrl(String u) {
+        if (u == null || u.isEmpty()) return false;
+        String p = u;
+        int q = p.indexOf('?');
+        if (q >= 0) p = p.substring(0, q);
+        int h = p.indexOf('#');
+        if (h >= 0) p = p.substring(0, h);
+        String low = p.toLowerCase(Locale.ROOT);
+        return low.endsWith(".jpg") || low.endsWith(".png") || low.endsWith(".webp");
+    }
+
     // ---------- 桥消息解析 ----------
 
     public static ParsedHarvest parseHarvestJson(String json) {
@@ -139,6 +201,7 @@ public final class CharmHarvestStore {
                 optStringStrict(obj, "name"),
                 optStringStrict(obj, "statusText"),
                 optStringStrict(obj, "videoSrc"),
+                optStringStrict(obj, "imageSrc"),
                 optStringStrict(obj, "poster"),
                 candidates,
                 Boolean.TRUE.equals(obj.opt("nativeCard")),
@@ -157,7 +220,7 @@ public final class CharmHarvestStore {
                 optStringStrict(obj, "url"));
     }
 
-    private static JSONObject parseCharmObject(String json, String kind) {
+    static JSONObject parseCharmObject(String json, String kind) {
         if (json == null || json.trim().isEmpty()) return null;
         try {
             Object parsed = new JSONTokener(json.trim()).nextValue();
@@ -175,7 +238,7 @@ public final class CharmHarvestStore {
         }
     }
 
-    private static String optStringStrict(JSONObject obj, String key) {
+    static String optStringStrict(JSONObject obj, String key) {
         if (obj.isNull(key)) return "";
         Object val = obj.opt(key);
         return (val instanceof String s) ? s : "";
@@ -183,7 +246,7 @@ public final class CharmHarvestStore {
 
     // ---------- 落盘 / 读取 ----------
 
-    /** 合并一条采集上报：name 空则沿用旧值；statusText 非空才更新对应条目（整条覆盖）。 */
+    /** 合并一条采集上报：name 空则沿用旧值；statusText 非空才更新对应条目（保优合并）。 */
     public synchronized boolean reportHarvest(long accountId, ParsedHarvest ev, long nowMs) {
         if (ev == null) return false;
         Harvest old = load(accountId);
@@ -191,7 +254,7 @@ public final class CharmHarvestStore {
         Map<String, MediaEntry> map = new LinkedHashMap<>();
         if (old != null) map.putAll(old.byStatus);
         if (!ev.statusText.isEmpty()) {
-            map.put(ev.statusText, new MediaEntry(ev.videoSrc, ev.poster, ev.candidates));
+            map.put(ev.statusText, mergeEntry(map.get(ev.statusText), ev));
             while (map.size() > MAX_STATUSES) {
                 String eldest = map.keySet().iterator().next();
                 map.remove(eldest);
@@ -199,6 +262,49 @@ public final class CharmHarvestStore {
         }
         Harvest merged = new Harvest(name, map, nowMs);
         prefs.putString(keyFor(accountId), toJson(merged));
+        return true;
+    }
+
+    /**
+     * 保优合并：http(s) video 一旦到手不被后续 blob/空快照冲掉（新 blob 只
+     * 更新 blobRef 备用）；image/poster/candidates 不被空值覆盖；localPath
+     * 是落盘成果，跨采集上报保留。
+     */
+    static MediaEntry mergeEntry(MediaEntry oldE, ParsedHarvest ev) {
+        String evHttpVideo = isHttpUrl(ev.videoSrc) ? ev.videoSrc : "";
+        String evBlob = isBlob(ev.videoSrc) ? ev.videoSrc : "";
+        String video;
+        String blobRef;
+        if (!evHttpVideo.isEmpty()) {
+            video = evHttpVideo;
+            blobRef = "";
+        } else {
+            video = oldE != null ? oldE.video : "";
+            blobRef = !evBlob.isEmpty() ? evBlob : (oldE != null ? oldE.blobRef : "");
+        }
+        String image = !ev.imageSrc.isEmpty() ? ev.imageSrc
+                : (oldE != null ? oldE.image : "");
+        String poster = !ev.poster.isEmpty() ? ev.poster
+                : (oldE != null ? oldE.poster : "");
+        List<String> candidates = !ev.candidates.isEmpty() ? ev.candidates
+                : (oldE != null ? oldE.candidates : Collections.emptyList());
+        String localPath = oldE != null ? oldE.localPath : "";
+        return new MediaEntry(video, blobRef, image, poster, candidates, localPath);
+    }
+
+    /** blob 字节回传落盘后回填本地路径；状态条目不存在则拒绝（不凭空造条目） */
+    public synchronized boolean setLocalPath(long accountId, String statusText, String path) {
+        if (statusText == null || statusText.isEmpty() || path == null || path.isEmpty()) {
+            return false;
+        }
+        Harvest old = load(accountId);
+        if (old == null) return false;
+        MediaEntry e = old.byStatus.get(statusText);
+        if (e == null) return false;
+        Map<String, MediaEntry> map = new LinkedHashMap<>(old.byStatus);
+        map.put(statusText, new MediaEntry(
+                e.video, e.blobRef, e.image, e.poster, e.candidates, path));
+        prefs.putString(keyFor(accountId), toJson(new Harvest(old.name, map, old.updatedAt)));
         return true;
     }
 
@@ -225,10 +331,7 @@ public final class CharmHarvestStore {
                                 if (v instanceof String s && !s.isEmpty()) candidates.add(s);
                             }
                         }
-                        map.put(status, new MediaEntry(
-                                optStringStrict(e, "src"),
-                                optStringStrict(e, "poster"),
-                                candidates));
+                        map.put(status, entryFromJson(e, candidates));
                     }
                 }
             }
@@ -236,6 +339,30 @@ public final class CharmHarvestStore {
         } catch (Exception ignored) {
             return null;
         }
+    }
+
+    /** 条目解析：新格式直接读分槽字段；旧格式只有 src，按类型归槽 */
+    private static MediaEntry entryFromJson(JSONObject e, List<String> candidates) {
+        String video = optStringStrict(e, "video");
+        String blobRef = optStringStrict(e, "blobRef");
+        String image = optStringStrict(e, "image");
+        String localPath = optStringStrict(e, "localPath");
+        if (e.has("src")) {
+            String oldSrc = optStringStrict(e, "src");
+            if (isImageUrl(oldSrc)) {
+                if (image.isEmpty()) image = oldSrc;
+            } else if (isBlob(oldSrc)) {
+                if (blobRef.isEmpty()) blobRef = oldSrc;
+            } else if (!oldSrc.isEmpty() && video.isEmpty()) {
+                video = oldSrc;
+            }
+        }
+        if (isBlob(video)) { // 防御：video 槽若混进 blob，挪回 blobRef
+            if (blobRef.isEmpty()) blobRef = video;
+            video = "";
+        }
+        return new MediaEntry(video, blobRef, image,
+                optStringStrict(e, "poster"), candidates, localPath);
     }
 
     private static String toJson(Harvest h) {
@@ -246,11 +373,14 @@ public final class CharmHarvestStore {
             JSONObject byStatus = new JSONObject();
             for (Map.Entry<String, MediaEntry> e : h.byStatus.entrySet()) {
                 JSONObject entry = new JSONObject();
-                entry.put("src", e.getValue().src);
+                entry.put("video", e.getValue().video);
+                entry.put("blobRef", e.getValue().blobRef);
+                entry.put("image", e.getValue().image);
                 entry.put("poster", e.getValue().poster);
                 JSONArray arr = new JSONArray();
                 for (String c : e.getValue().candidates) arr.put(c);
                 entry.put("candidates", arr);
+                entry.put("localPath", e.getValue().localPath);
                 byStatus.put(e.getKey(), entry);
             }
             obj.put("byStatus", byStatus);
@@ -261,10 +391,6 @@ public final class CharmHarvestStore {
     }
 
     // ---------- 媒体挑选（纯函数） ----------
-
-    public static boolean isHttpUrl(String u) {
-        return u != null && (u.startsWith("https://") || u.startsWith("http://"));
-    }
 
     /** 工作中媒体：努力工作 > 含「工作」 > 任一非「空闲」条目（字典序第一） */
     public static PickedMedia pickWorking(Harvest h) {
@@ -305,11 +431,11 @@ public final class CharmHarvestStore {
         return null;
     }
 
-    /** 条目的可播地址序列：http(s) src 在前，其后 candidates 里的 http(s)，去重保序 */
+    /** 条目的可播地址序列：http(s) video 在前，其后 candidates 里的 http(s)，去重保序 */
     public static List<String> playableUrls(MediaEntry entry) {
         List<String> out = new ArrayList<>();
         if (entry == null) return out;
-        if (isHttpUrl(entry.src)) out.add(entry.src);
+        if (isHttpUrl(entry.video)) out.add(entry.video);
         for (String c : entry.candidates) {
             if (isHttpUrl(c) && !out.contains(c)) out.add(c);
         }
@@ -326,11 +452,44 @@ public final class CharmHarvestStore {
         return null;
     }
 
-    /** 是否有任一可直接用的远程媒体（http 视频地址/候选/poster） */
+    /**
+     * 静帧图挑选（媒体链里 poster/image 同一路）：指定条目的 poster →
+     * image，其次任一条目的 poster → image（字典序）。
+     */
+    public static String pickStillImage(Harvest h, PickedMedia preferred) {
+        if (h == null) return null;
+        if (preferred != null) {
+            if (isHttpUrl(preferred.entry.poster)) return preferred.entry.poster;
+            if (isHttpUrl(preferred.entry.image)) return preferred.entry.image;
+        }
+        for (MediaEntry e : h.byStatus.values()) {
+            if (isHttpUrl(e.poster)) return e.poster;
+            if (isHttpUrl(e.image)) return e.image;
+        }
+        return null;
+    }
+
+    /**
+     * 是否需要触发 blob 字节回传：有 blobRef、无任何 http(s) 视频/候选、
+     * 本地尚无落盘文件。
+     */
+    public static boolean needsBlobFetch(MediaEntry e) {
+        if (e == null) return false;
+        if (e.blobRef.isEmpty()) return false;
+        if (!e.localPath.isEmpty()) return false;
+        if (isHttpUrl(e.video)) return false;
+        for (String c : e.candidates) {
+            if (isHttpUrl(c)) return false;
+        }
+        return true;
+    }
+
+    /** 是否有任一可直接用的媒体（本地文件 / http 视频/候选 / poster / image） */
     public static boolean hasUsableMedia(Harvest h) {
         if (h == null) return false;
         for (MediaEntry e : h.byStatus.values()) {
-            if (isHttpUrl(e.src) || isHttpUrl(e.poster)) return true;
+            if (!e.localPath.isEmpty()) return true;
+            if (isHttpUrl(e.video) || isHttpUrl(e.poster) || isHttpUrl(e.image)) return true;
             for (String c : e.candidates) {
                 if (isHttpUrl(c)) return true;
             }

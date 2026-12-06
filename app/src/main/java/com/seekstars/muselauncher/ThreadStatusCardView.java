@@ -41,11 +41,13 @@ import java.util.concurrent.Executors;
  * onTouchEvent/onInterceptTouchEvent 一律返回 false，事件落到 WebView。
  *
  * 媒体回退链（宿主按此顺序组装 Model 后传入，本类负责逐级执行）：
- *   1. videoUrls 逐个试播（MediaPlayer + TextureView，循环静音，
+ *   1. localPath 本地文件（blob 字节回传落盘的视频，debug19 新增）；
+ *   2. videoUrls 逐个试播（MediaPlayer + TextureView，循环静音，
  *      onError 换下一个；blob: 地址已在宿主侧过滤掉，不会传进来）；
- *   2. posterUrl 远程图（HttpURLConnection 异步加载 + 内存缓存）；
- *   3. fallbackBitmap（账号本地头像图，宿主从 AvatarStore 取）；
- *   4. 全失败 → 整卡隐藏，不留空壳。
+ *   3. posterUrl 远程图（poster/image 同一路，HttpURLConnection 异步
+ *      加载 + 内存缓存）；
+ *   4. fallbackBitmap（账号本地头像图，宿主从 AvatarStore 取）；
+ *   5. 全失败 → 整卡隐藏，不留空壳。
  * 状态不变（mediaKey 相同）不重载媒体，只更新文案。切账号/切页面由
  * 宿主调用 hideCard()/showCard() 重绑；淡入淡出 150ms。
  */
@@ -55,13 +57,16 @@ public final class ThreadStatusCardView extends LinearLayout {
     public static final class Model {
         public final String name;
         public final String statusText;
+        /** blob 回传落盘的本地视频文件绝对路径（无则为 null/空） */
+        public final String localPath;
         public final List<String> videoUrls;
         public final String posterUrl;
         public final Bitmap fallbackBitmap;
         public final boolean darkMode;
 
         public Model(String name, String statusText, List<String> videoUrls,
-                     String posterUrl, Bitmap fallbackBitmap, boolean darkMode) {
+                     String posterUrl, Bitmap fallbackBitmap, boolean darkMode,
+                     String localPath) {
             this.name = name == null ? "" : name;
             this.statusText = statusText == null ? "" : statusText;
             this.videoUrls = videoUrls == null
@@ -70,10 +75,17 @@ public final class ThreadStatusCardView extends LinearLayout {
             this.posterUrl = posterUrl;
             this.fallbackBitmap = fallbackBitmap;
             this.darkMode = darkMode;
+            this.localPath = localPath;
+        }
+
+        public Model(String name, String statusText, List<String> videoUrls,
+                     String posterUrl, Bitmap fallbackBitmap, boolean darkMode) {
+            this(name, statusText, videoUrls, posterUrl, fallbackBitmap, darkMode, null);
         }
 
         String mediaKey() {
             StringBuilder sb = new StringBuilder();
+            sb.append(localPath == null ? "" : localPath).append('\n');
             for (String u : videoUrls) sb.append(u).append('\n');
             sb.append('|').append(posterUrl == null ? "" : posterUrl);
             sb.append('|').append(fallbackBitmap == null
@@ -111,6 +123,8 @@ public final class ThreadStatusCardView extends LinearLayout {
     private MediaPlayer player;
     private Surface surface;
     private boolean surfaceReady;
+    /** 本轮试播序列：localPath（若有）在首，其后 videoUrls */
+    private List<String> sources = Collections.emptyList();
     private int tryIndex;
     private boolean stillShown;
 
@@ -292,18 +306,24 @@ public final class ThreadStatusCardView extends LinearLayout {
         releasePlayer();
         imageView.setVisibility(GONE);
         textureView.setVisibility(VISIBLE);
+        List<String> seq = new ArrayList<>();
+        if (model != null && model.localPath != null && !model.localPath.isEmpty()) {
+            seq.add(model.localPath);
+        }
+        if (model != null) seq.addAll(model.videoUrls);
+        sources = seq;
         tryIndex = 0;
         tryNextVideo(gen);
     }
 
     private void tryNextVideo(int gen) {
         if (gen != generation || model == null) return;
-        if (tryIndex >= model.videoUrls.size()) {
+        if (tryIndex >= sources.size()) {
             showStillFallback(gen);
             return;
         }
         if (!surfaceReady || surface == null) return; // 等 onSurfaceTextureAvailable 续上
-        String url = model.videoUrls.get(tryIndex++);
+        String url = sources.get(tryIndex++);
         MediaPlayer mp = new MediaPlayer();
         player = mp;
         try {

@@ -7,14 +7,27 @@ package com.seekstars.muselauncher;
  * group/status-avatar：56×56 圆形动态头像 VIDEO + 助手名 + 状态行），
  * 旁聊页平台不渲染此卡。用户选定方案：启动器用自己的原生 View 在旁聊页
  * 之上补一张同款卡，素材必须用原装卡的真实数据——本脚本负责在页面里
- * **只读观察**原生卡，把 {助手名, 状态文本, 视频地址, poster, 候选资源}
+ * **只读观察**原生卡，把 {助手名, 状态文本, 视频/图片地址, poster, 候选}
  * 经 MuseCharm 桥回传宿主（{@link CharmHarvestStore} 按账号落盘）。
  *
  * 红线：脚本只读 DOM（querySelector / textContent / currentSrc /
- * performance 资源表）+ MutationObserver 观察，绝不改页面 DOM/样式，
- * 与 TaskProbeHelper 同性质。视频地址为 blob: 或为空时，浏览器里播不了，
- * 此时从 performance.getEntriesByType('resource') 收集最近的 .mp4/.webm
- * 资源 URL（最多 5 条、时间倒序）作候选一并回传，宿主侧逐个试播。
+ * performance 资源表）+ MutationObserver 观察 + fetch 页面自己的 blob
+ * 字节，绝不改页面 DOM/样式，与 TaskProbeHelper 同性质。
+ *
+ * 媒体分槽（debug19，真机证据驱动）：卡内 VIDEO 的地址几乎总是 blob:
+ * （原生层播不了），而同卡的 IMG 是可直达的 https 静态图。两者分开报：
+ * VIDEO.currentSrc → videoSrc，IMG.src → imageSrc，poster 取 VIDEO 的
+ * poster 属性。宿主侧按槽保优合并，https 图不会再被 blob 记录冲掉。
+ *
+ * 候选放宽（debug19）：videoSrc 不是 http(s) 时收集候选，两路合并去重
+ * 上限 6——①URL 任意位置含 .mp4/.webm（带 query 也算）；②fetch/xhr 且
+ * encodedBodySize ≥ 50KB 的资源（按体积降序）。仍以时间倒序为先。
+ *
+ * blob 字节回传兜底（debug19）：宿主在「某状态只有 blobRef、无任何
+ * http(s) 视频/候选、本地无落盘文件」时调 requestBlob(statusText)，页面
+ * fetch 该状态最近的 blob → 校验 video/* 且 ≤8MB → base64 分片
+ * （单片 ≤12KB）经 onBlobBegin/onBlobChunk/onBlobEnd 回传，宿主组装
+ * 落盘后原生层按本地文件播放。同一 blobRef 只传一次。
  *
  * 注入落点：MainActivity.onPageFinished 的既有同步点（与 TaskProbe 并列），
  * 所有 muse.ai 页面都注入；没有原生卡的页面（旁聊等）扫不到目标就静默。
@@ -22,7 +35,7 @@ package com.seekstars.muselauncher;
  */
 public final class CharmHarvestHelper {
 
-    public static final String SCRIPT_VERSION = "1.0-launcher";
+    public static final String SCRIPT_VERSION = "1.1-launcher";
 
     private CharmHarvestHelper() {
     }
@@ -37,11 +50,11 @@ public final class CharmHarvestHelper {
     }
 
     private static String getCoreScript() {
-        StringBuilder sb = new StringBuilder(6144);
+        StringBuilder sb = new StringBuilder(10240);
         sb.append("(function () {\n");
         sb.append("  'use strict';\n");
         sb.append("\n");
-        sb.append("  var VERSION = '1.0-launcher';\n");
+        sb.append("  var VERSION = '1.1-launcher';\n");
         sb.append("  if (window.__museCharmHarvest && window.__museCharmHarvest.version === VERSION) {\n");
         sb.append("    return;\n");
         sb.append("  }\n");
@@ -52,12 +65,19 @@ public final class CharmHarvestHelper {
         sb.append("  var STATUS_RE = /努力工作中|空闲中|努力工作|工作中|连接中|制作中|等待中|思考中/;\n");
         sb.append("  var DEBOUNCE_MS = 700;\n");
         sb.append("  var DEEP_WALK_MIN_GAP_MS = 3000;\n");
+        sb.append("  var MAX_CANDIDATES = 6;\n");
+        sb.append("  var BIG_FETCH_BYTES = 51200;\n");
+        sb.append("  var MAX_BLOB_BYTES = 8 * 1024 * 1024;\n");
+        sb.append("  var CHUNK_RAW_BYTES = 9216;\n"); // 9216 % 3 == 0，分片 base64 恰 12288 字符（12KB）
         sb.append("\n");
         sb.append("  var running = false;\n");
         sb.append("  var observer = null;\n");
         sb.append("  var debounceTimer = null;\n");
         sb.append("  var lastSent = '';\n");
         sb.append("  var lastDeepWalkAt = 0;\n");
+        sb.append("  var lastBlobByStatus = {};\n"); // 状态文本 → 最近见到的 blob: 视频地址
+        sb.append("  var sentBlobRefs = {};\n");     // 已回传过的 blobRef（只传一次）
+        sb.append("  var blobSeq = 0;\n");
         sb.append("\n");
         sb.append("  function norm(s) {\n");
         sb.append("    return (s || '').replace(/\\s+/g, ' ').trim();\n");
@@ -67,25 +87,35 @@ public final class CharmHarvestHelper {
         sb.append("    return (e && typeof e.className === 'string') ? e.className : '';\n");
         sb.append("  }\n");
         sb.append("\n");
-        sb.append("  function emit(payload) {\n");
-        sb.append("    if (!running || !payload) return;\n");
+        sb.append("  function sendBridge(method, payload) {\n");
+        sb.append("    if (!payload) return false;\n");
         sb.append("    payload.__museCharm = true;\n");
-        sb.append("    payload.kind = 'harvest';\n");
-        sb.append("    payload.url = window.location ? window.location.href : '';\n");
         sb.append("    var raw = JSON.stringify(payload);\n");
-        sb.append("    if (raw === lastSent) return;\n");
-        sb.append("    lastSent = raw;\n");
         sb.append("    try {\n");
-        sb.append("      if (window.MuseCharm && typeof window.MuseCharm.onHarvest === 'function') {\n");
-        sb.append("        window.MuseCharm.onHarvest(raw);\n");
-        sb.append("        return;\n");
+        sb.append("      if (window.MuseCharm && typeof window.MuseCharm[method] === 'function') {\n");
+        sb.append("        window.MuseCharm[method](raw);\n");
+        sb.append("        return true;\n");
         sb.append("      }\n");
         sb.append("    } catch (e) {}\n");
         sb.append("    try {\n");
         sb.append("      if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {\n");
         sb.append("        window.chrome.webview.postMessage(raw);\n");
+        sb.append("        return true;\n");
         sb.append("      }\n");
         sb.append("    } catch (e) {}\n");
+        sb.append("    return false;\n");
+        sb.append("  }\n");
+        sb.append("\n");
+        sb.append("  function emit(payload) {\n");
+        sb.append("    if (!running || !payload) return;\n");
+        sb.append("    payload.kind = 'harvest';\n");
+        sb.append("    payload.url = window.location ? window.location.href : '';\n");
+        sb.append("    var raw = JSON.stringify(payload);\n");
+        sb.append("    if (raw === lastSent) return;\n");
+        sb.append("    lastSent = raw;\n");
+        sb.append("    // sendBridge 会补 __museCharm 标记；这里先比对的是不含标记的原文，\n");
+        sb.append("    // 与上一版一致用 payload 自身序列化去重\n");
+        sb.append("    sendBridge('onHarvest', payload);\n");
         sb.append("  }\n");
         sb.append("\n");
         sb.append("  // 深度遍历（含 shadow DOM），收集全部元素；找卡的慢路径兜底用\n");
@@ -121,17 +151,22 @@ public final class CharmHarvestHelper {
         sb.append("    return null;\n");
         sb.append("  }\n");
         sb.append("\n");
+        sb.append("  // 分槽取媒体：VIDEO 与 IMG 各取其一（带 charm 类名者优先），互不混槽\n");
         sb.append("  function mediaOf(card) {\n");
         sb.append("    var all = walkAll(card, []);\n");
-        sb.append("    var firstVideo = null, firstImg = null, charm = null;\n");
+        sb.append("    var video = null, img = null, charmVideo = null, charmImg = null;\n");
         sb.append("    for (var i = 0; i < all.length; i++) {\n");
         sb.append("      var e = all[i];\n");
-        sb.append("      if (e.tagName !== 'VIDEO' && e.tagName !== 'IMG') continue;\n");
-        sb.append("      if (!charm && cls(e).indexOf('hatch-muse-charm-media') >= 0) charm = e;\n");
-        sb.append("      if (e.tagName === 'VIDEO' && !firstVideo) firstVideo = e;\n");
-        sb.append("      if (e.tagName === 'IMG' && !firstImg) firstImg = e;\n");
+        sb.append("      var isCharm = cls(e).indexOf('hatch-muse-charm-media') >= 0;\n");
+        sb.append("      if (e.tagName === 'VIDEO') {\n");
+        sb.append("        if (isCharm && !charmVideo) charmVideo = e;\n");
+        sb.append("        if (!video) video = e;\n");
+        sb.append("      } else if (e.tagName === 'IMG') {\n");
+        sb.append("        if (isCharm && !charmImg) charmImg = e;\n");
+        sb.append("        if (!img) img = e;\n");
+        sb.append("      }\n");
         sb.append("    }\n");
-        sb.append("    return charm || firstVideo || firstImg || null;\n");
+        sb.append("    return { video: charmVideo || video, img: charmImg || img };\n");
         sb.append("  }\n");
         sb.append("\n");
         sb.append("  function textsOf(card) {\n");
@@ -154,19 +189,36 @@ public final class CharmHarvestHelper {
         sb.append("    return { name: name, status: status };\n");
         sb.append("  }\n");
         sb.append("\n");
+        sb.append("  // 候选两路合并：①URL 含 .mp4/.webm（任意位置，时间倒序）\n");
+        sb.append("  // ②fetch/xhr 且 encodedBodySize ≥ 50KB（体积降序），去重上限 6\n");
         sb.append("  function resourceCandidates() {\n");
         sb.append("    var out = [];\n");
         sb.append("    try {\n");
         sb.append("      if (!window.performance || typeof window.performance.getEntriesByType !== 'function') return out;\n");
         sb.append("      var entries = window.performance.getEntriesByType('resource') || [];\n");
-        sb.append("      var media = [];\n");
+        sb.append("      var media = [], big = [], seen = {};\n");
         sb.append("      for (var i = 0; i < entries.length; i++) {\n");
-        sb.append("        var nm = (entries[i] && entries[i].name) || '';\n");
-        sb.append("        if (/\\.(mp4|webm)(\\?|#|$)/i.test(nm)) media.push(nm);\n");
+        sb.append("        var e = entries[i];\n");
+        sb.append("        if (!e || !e.name) continue;\n");
+        sb.append("        if (/\\.(mp4|webm)/i.test(e.name)) media.push(e.name);\n");
+        sb.append("        var it = e.initiatorType || '';\n");
+        sb.append("        if ((it === 'fetch' || it === 'xmlhttprequest')\n");
+        sb.append("            && (e.encodedBodySize || 0) >= BIG_FETCH_BYTES) big.push(e);\n");
         sb.append("      }\n");
-        sb.append("      for (var j = media.length - 1; j >= 0 && out.length < 5; j--) out.push(media[j]);\n");
+        sb.append("      big.sort(function (a, b) { return (b.encodedBodySize || 0) - (a.encodedBodySize || 0); });\n");
+        sb.append("      for (var j = media.length - 1; j >= 0 && out.length < MAX_CANDIDATES; j--) {\n");
+        sb.append("        if (!seen[media[j]]) { seen[media[j]] = true; out.push(media[j]); }\n");
+        sb.append("      }\n");
+        sb.append("      for (var k = 0; k < big.length && out.length < MAX_CANDIDATES; k++) {\n");
+        sb.append("        if (!seen[big[k].name]) { seen[big[k].name] = true; out.push(big[k].name); }\n");
+        sb.append("      }\n");
         sb.append("    } catch (e) {}\n");
         sb.append("    return out;\n");
+        sb.append("  }\n");
+        sb.append("\n");
+        sb.append("  function elemSrc(el) {\n");
+        sb.append("    if (!el) return '';\n");
+        sb.append("    try { return el.currentSrc || el.src || el.getAttribute('src') || ''; } catch (e) { return ''; }\n");
         sb.append("  }\n");
         sb.append("\n");
         sb.append("  function scan() {\n");
@@ -175,21 +227,82 @@ public final class CharmHarvestHelper {
         sb.append("    if (!card) return;\n");
         sb.append("    var media = mediaOf(card);\n");
         sb.append("    var texts = textsOf(card);\n");
-        sb.append("    var src = '', poster = '';\n");
-        sb.append("    if (media) {\n");
-        sb.append("      try { src = media.currentSrc || media.src || media.getAttribute('src') || ''; } catch (e) {}\n");
-        sb.append("      try { poster = media.poster || media.getAttribute('poster') || ''; } catch (e) {}\n");
+        sb.append("    var videoSrc = elemSrc(media.video);\n");
+        sb.append("    var imageSrc = elemSrc(media.img);\n");
+        sb.append("    var poster = '';\n");
+        sb.append("    if (media.video) {\n");
+        sb.append("      try { poster = media.video.poster || media.video.getAttribute('poster') || ''; } catch (e) {}\n");
+        sb.append("    }\n");
+        sb.append("    if (texts.status && videoSrc.indexOf('blob:') === 0) {\n");
+        sb.append("      lastBlobByStatus[texts.status] = videoSrc;\n");
         sb.append("    }\n");
         sb.append("    var candidates = [];\n");
-        sb.append("    if (!src || src.indexOf('blob:') === 0) candidates = resourceCandidates();\n");
+        sb.append("    if (!/^https?:\\/\\//i.test(videoSrc)) candidates = resourceCandidates();\n");
         sb.append("    emit({\n");
         sb.append("      name: texts.name,\n");
         sb.append("      statusText: texts.status,\n");
-        sb.append("      videoSrc: src,\n");
+        sb.append("      videoSrc: videoSrc,\n");
+        sb.append("      imageSrc: imageSrc,\n");
         sb.append("      poster: poster,\n");
         sb.append("      candidates: candidates,\n");
         sb.append("      nativeCard: true\n");
         sb.append("    });\n");
+        sb.append("  }\n");
+        sb.append("\n");
+        sb.append("  // ---------- blob 字节回传兜底 ----------\n");
+        sb.append("\n");
+        sb.append("  function b64Chunks(buf) {\n");
+        sb.append("    var bytes = new Uint8Array(buf);\n");
+        sb.append("    var parts = [];\n");
+        sb.append("    for (var off = 0; off < bytes.length; off += CHUNK_RAW_BYTES) {\n");
+        sb.append("      var slice = bytes.subarray(off, Math.min(off + CHUNK_RAW_BYTES, bytes.length));\n");
+        sb.append("      var bin = '';\n");
+        sb.append("      var STEP = 8192;\n");
+        sb.append("      for (var i = 0; i < slice.length; i += STEP) {\n");
+        sb.append("        bin += String.fromCharCode.apply(null, slice.subarray(i, Math.min(i + STEP, slice.length)));\n");
+        sb.append("      }\n");
+        sb.append("      parts.push(btoa(bin));\n");
+        sb.append("    }\n");
+        sb.append("    return parts;\n");
+        sb.append("  }\n");
+        sb.append("\n");
+        sb.append("  function blobToBuffer(blob) {\n");
+        sb.append("    if (blob && typeof blob.arrayBuffer === 'function') return blob.arrayBuffer();\n");
+        sb.append("    return new Promise(function (resolve, reject) {\n");
+        sb.append("      try {\n");
+        sb.append("        var fr = new FileReader();\n");
+        sb.append("        fr.onload = function () { resolve(fr.result); };\n");
+        sb.append("        fr.onerror = function () { reject(fr.error); };\n");
+        sb.append("        fr.readAsArrayBuffer(blob);\n");
+        sb.append("      } catch (e) { reject(e); }\n");
+        sb.append("    });\n");
+        sb.append("  }\n");
+        sb.append("\n");
+        sb.append("  // 宿主在「只有 blobRef、无 http 视频/候选、无本地文件」时调用；\n");
+        sb.append("  // 同一 blobRef 只传一次。返回 Promise 便于测试等待，失败静默。\n");
+        sb.append("  function requestBlob(status) {\n");
+        sb.append("    if (!running || !status) return Promise.resolve(false);\n");
+        sb.append("    var ref = lastBlobByStatus[status];\n");
+        sb.append("    if (!ref || sentBlobRefs[ref]) return Promise.resolve(false);\n");
+        sb.append("    if (typeof fetch !== 'function') return Promise.resolve(false);\n");
+        sb.append("    sentBlobRefs[ref] = true;\n");
+        sb.append("    return fetch(ref).then(function (resp) { return resp.blob(); }).then(function (blob) {\n");
+        sb.append("      if (!blob) return false;\n");
+        sb.append("      var type = blob.type || '';\n");
+        sb.append("      if (type.indexOf('video/') !== 0) return false;\n");
+        sb.append("      if (!blob.size || blob.size > MAX_BLOB_BYTES) return false;\n");
+        sb.append("      return blobToBuffer(blob).then(function (buf) {\n");
+        sb.append("        if (!buf || buf.byteLength !== blob.size) return false;\n");
+        sb.append("        var tid = 'b' + (++blobSeq) + 'x' + Math.floor(Math.random() * 4294967296).toString(36);\n");
+        sb.append("        var chunks = b64Chunks(buf);\n");
+        sb.append("        sendBridge('onBlobBegin', { kind: 'blobBegin', tid: tid, status: status, mime: type, size: blob.size });\n");
+        sb.append("        for (var i = 0; i < chunks.length; i++) {\n");
+        sb.append("          sendBridge('onBlobChunk', { kind: 'blobChunk', tid: tid, seq: i, b64: chunks[i] });\n");
+        sb.append("        }\n");
+        sb.append("        sendBridge('onBlobEnd', { kind: 'blobEnd', tid: tid });\n");
+        sb.append("        return true;\n");
+        sb.append("      });\n");
+        sb.append("    }).catch(function () { return false; });\n");
         sb.append("  }\n");
         sb.append("\n");
         sb.append("  function scheduleScan() {\n");
@@ -231,6 +344,7 @@ public final class CharmHarvestHelper {
         sb.append("    version: VERSION,\n");
         sb.append("    start: start,\n");
         sb.append("    stop: stop,\n");
+        sb.append("    requestBlob: requestBlob,\n");
         sb.append("    isRunning: function () { return running; }\n");
         sb.append("  };\n");
         sb.append("})();\n");
