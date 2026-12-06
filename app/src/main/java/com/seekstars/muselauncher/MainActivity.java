@@ -228,12 +228,12 @@ public class MainActivity extends AppCompatActivity {
     private final java.util.Set<Long> probeActiveAccounts = new java.util.HashSet<>();
     /** 账号额度快照缓存（账号行周/永久双进度条的数据源，30 分钟一刷） */
     private QuotaStore quotaStore;
-    /** 额度探针串行队列：同一时刻只允许一个账号的页面跑探针，避免多页同时弹设置框 */
+    /** 额度探针串行队列：同一时刻只跑一个账号的探针，避免多个临时 WebView 并发加载 */
     private final ArrayDeque<Long> quotaQueue = new ArrayDeque<>();
     private final Set<Long> quotaQueued = new HashSet<>();
     private long quotaProbeAccountId = -1;
-    /** 本轮探针是否为读取临时 resume 了后台 WebView（读完需恢复 onPause + GONE） */
-    private boolean quotaProbeRestorePause;
+    /** 本轮探针专用的临时隐藏 WebView（不加入任何布局，绑定账号 Profile，跑完即销毁） */
+    private WebView quotaProbeWebView;
     private Runnable quotaTimeoutRunnable;
     /** 自定义背景层：位于 webContainer 最底层（背景图 + 主题色遮罩），在所有 WebView 之下 */
     private ImageView backgroundImageView;
@@ -2039,15 +2039,11 @@ public class MainActivity extends AppCompatActivity {
 
     // ---------- WebView（每账号独立实例） ----------
 
-    private WebView getOrCreateWebView(final Account a) {
-        WebView wv = webViews.get(a.id);
-        if (wv != null) return wv;
-
-        wv = new WebView(this);
-        wv.setLayoutParams(new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        wv.setBackgroundColor(ContextCompat.getColor(themedContext(), R.color.chat_bg));
-
+    /**
+     * muse.ai 页面 WebView 的统一设置：主 WebView 与额度探针的临时隐藏 WebView 共用，
+     * 保证两边 UA / 视口 / 存储口径完全一致（探针页面的 DOM 结构须与用户看到的一致）。
+     */
+    private static void applyMuseWebSettings(WebView wv) {
         WebSettings s = wv.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
@@ -2075,6 +2071,18 @@ public class MainActivity extends AppCompatActivity {
             chromeUa = chromeUa.replaceAll("\\s*Version/[\\d.]+", "");
             s.setUserAgentString(chromeUa);
         }
+    }
+
+    private WebView getOrCreateWebView(final Account a) {
+        WebView wv = webViews.get(a.id);
+        if (wv != null) return wv;
+
+        wv = new WebView(this);
+        wv.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        wv.setBackgroundColor(ContextCompat.getColor(themedContext(), R.color.chat_bg));
+
+        applyMuseWebSettings(wv);
 
         wv.setWebViewClient(new WebViewClient() {
             @Override
@@ -2255,7 +2263,8 @@ public class MainActivity extends AppCompatActivity {
 
         wv.addJavascriptInterface(new MuseDownloadBridge(), "MuseDownload");
         wv.addJavascriptInterface(new MuseTaskBridge(a.id), "MuseTask");
-        wv.addJavascriptInterface(new MuseQuotaBridge(a.id), "MuseQuota");
+        // 注意：MuseQuota 桥只挂在额度探针的临时隐藏 WebView 上，不挂主 WebView——
+        // 探针绝不在用户可见的页面里执行（v1.5.9 曾在主 WebView 跑导致设置框闪现）。
         final WebView downloadWebView = wv;
         wv.setDownloadListener((url, userAgent, contentDisposition, mimeType, length) ->
                 handleWebDownload(downloadWebView, a.id, url, userAgent, contentDisposition, mimeType));
@@ -2804,6 +2813,9 @@ public class MainActivity extends AppCompatActivity {
             activeUpdateCancelFlag = null;
         }
         mainHandler.removeCallbacksAndMessages(null);
+        quotaProbeAccountId = -1;
+        quotaTimeoutRunnable = null;
+        destroyQuotaProbeWebView();
         if (webContainer != null) webContainer.removeCallbacks(hideSplashRunnable);
         probeQueue = null;
         for (WebView popup : new ArrayList<>(transientPopups)) {
@@ -4460,70 +4472,125 @@ public class MainActivity extends AppCompatActivity {
     // ---------- 账号额度（周 / 永久双进度条：页内探针读取 + 30 分钟缓存） ----------
 
     /**
-     * 列表渲染后的顺带刷新：已登录、页面已加载、快照过期（或从未读到）的账号排队读取。
-     * 当前账号只在抽屉打开（用户正看着账号列表）时读，避免聊天中途页面弹设置框；
-     * 后台账号在自己的不可见 WebView 里读，用户无感。脚本在该账号 WebView 的
-     * muse.ai 页面内执行，天然走该账号的会话与代理（与任务探针同一套机制）。
+     * 列表渲染后的顺带刷新：已登录且快照过期（或从未读到）的账号排队读取。
+     * 探针跑在一次性的隐藏 WebView 里（见 startQuotaProbe），与用户正看的页面完全
+     * 隔离，任何账号、任何时机都可读，只受 30 分钟 TTL 与串行队列约束。
      */
     private void maybeRefreshQuotas() {
         if (quotaStore == null || store == null) return;
         long now = System.currentTimeMillis();
-        boolean drawerOpen = drawerLayout != null && drawerContent != null
-                && drawerLayout.isDrawerOpen(drawerContent);
         for (Account a : store.all()) {
             if (!a.logged) continue;
             QuotaStore.Entry e = quotaStore.get(a.id);
             if (e != null && !QuotaStore.isStale(e.fetchedAtMs, now)) continue;
             if (a.id == quotaProbeAccountId || quotaQueued.contains(a.id)) continue;
-            WebView wv = webViews.get(a.id);
-            if (wv == null || !Boolean.TRUE.equals(webLoaded.get((int) a.id))) continue;
-            if (a.id == store.getCurrentId() && !drawerOpen) continue;
             quotaQueued.add(a.id);
             quotaQueue.add(a.id);
         }
         pumpQuotaQueue();
     }
 
-    /** 串行泵：取队首仍有效的账号跑一轮探针（账号须仍在、已登录、页面停在 muse.ai） */
+    /** 串行泵：取队首仍有效的账号（须仍在且已登录）跑一轮探针 */
     private void pumpQuotaQueue() {
         if (quotaProbeAccountId != -1) return;
         while (!quotaQueue.isEmpty()) {
             long id = quotaQueue.poll();
             quotaQueued.remove(id);
             Account a = store != null ? store.findById(id) : null;
-            WebView wv = webViews.get(id);
-            if (a == null || !a.logged || wv == null
-                    || !Boolean.TRUE.equals(webLoaded.get((int) id))) continue;
-            String url = null;
-            try {
-                url = wv.getUrl();
-            } catch (Exception ignored) {
-            }
-            if (url == null || !url.contains("muse.ai")) continue;
-            startQuotaProbe(id, wv);
+            if (a == null || !a.logged) continue;
+            startQuotaProbe(id);
             return;
         }
     }
 
-    private void startQuotaProbe(final long accountId, WebView wv) {
+    /**
+     * 起一轮探针：新建临时 WebView 并绑定该账号的 Profile（与主 WebView 共享同一
+     * 隔离环境，登录态/Cookie/代理一致），但不加入任何布局、用户永远看不见；
+     * 设置与主 WebView 共用 applyMuseWebSettings。页面加载完成后执行探针脚本，
+     * 结果经 MuseQuota 桥回传；桥回传、页面主框架报错或 30 秒超时任一发生即
+     * 收尾并销毁临时 WebView。30 秒超时先于一切武装：创建/加载/执行任何一步抛
+     * 异常、或个别机型未挂载的 WebView 不触发 onPageFinished，都由它兜底收尾。
+     */
+    private void startQuotaProbe(final long accountId) {
         quotaProbeAccountId = accountId;
-        boolean isCurrent = wv == currentWebView;
-        quotaProbeRestorePause = !isCurrent && !shouldKeepInactiveWebViewAlive(accountId);
-        if (!isCurrent) {
-            // 后台页可能处于 onPause / GONE：临时恢复为不可见可运行，读完在 finish 里还原
-            if (wv.getVisibility() != View.VISIBLE) wv.setVisibility(View.INVISIBLE);
-            wv.onResume();
-        }
         quotaTimeoutRunnable = () -> finishQuotaProbe(accountId, null);
         mainHandler.postDelayed(quotaTimeoutRunnable, 30_000);
         try {
-            wv.evaluateJavascript(QuotaHelper.buildProbeScript(), null);
-        } catch (Exception ignored) {
+            final WebView probe = new WebView(this);
+            quotaProbeWebView = probe;
+            applyMuseWebSettings(probe);
+            // Profile 必须在任何页面加载前设置，且每个 WebView 只能设置一次
+            WebViewCompat.setProfile(probe, profileName(accountId));
+            try {
+                Profile p = profileStore.getProfile(profileName(accountId));
+                if (p != null) {
+                    CookieManager cm = p.getCookieManager();
+                    cm.setAcceptCookie(true);
+                    cm.setAcceptThirdPartyCookies(probe, true);
+                }
+            } catch (Exception ignored) {
+            }
+            probe.addJavascriptInterface(
+                    new MuseQuotaBridge(accountId, this::onQuotaBridgeResult), "MuseQuota");
+            probe.setWebViewClient(new WebViewClient() {
+                private boolean probeStarted;
+
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    if (probeStarted || view != quotaProbeWebView
+                            || accountId != quotaProbeAccountId) return;
+                    if (!MuseUrlHelper.isMusePage(url)) return;
+                    probeStarted = true;
+                    try {
+                        view.evaluateJavascript(QuotaHelper.buildProbeScript(), null);
+                    } catch (Exception e) {
+                        finishQuotaProbe(accountId, null);
+                    }
+                }
+
+                @Override
+                public void onReceivedError(WebView view, WebResourceRequest request,
+                                            WebResourceError error) {
+                    if (request.isForMainFrame() && view == quotaProbeWebView
+                            && accountId == quotaProbeAccountId) {
+                        finishQuotaProbe(accountId, null);
+                    }
+                }
+
+                @Override
+                public boolean onRenderProcessGone(WebView view,
+                                                   RenderProcessGoneDetail detail) {
+                    if (view == quotaProbeWebView && accountId == quotaProbeAccountId) {
+                        finishQuotaProbe(accountId, null);
+                    }
+                    return true;
+                }
+            });
+            // 未挂载的 WebView 默认 0×0：按屏幕尺寸 measure/layout 让页面以正常
+            // 移动端视口布局（dock 设置入口等元素才存在且可见），仅布局计算不进视图树
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            probe.measure(
+                    View.MeasureSpec.makeMeasureSpec(dm.widthPixels, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(dm.heightPixels, View.MeasureSpec.EXACTLY));
+            probe.layout(0, 0, dm.widthPixels, dm.heightPixels);
+            probe.onResume();
+            probe.loadUrl(START_URL);
+        } catch (Exception e) {
             finishQuotaProbe(accountId, null);
         }
     }
 
-    /** 探针收尾：读到才落缓存，失败静默保留旧值；恢复后台页状态并泵下一个 */
+    /** MuseQuota 桥回传入口（在 JavaBridge 线程上调用）：解析后切回主线程收尾 */
+    private void onQuotaBridgeResult(long accountId, String json) {
+        if (json == null || json.length() > 65_536) {
+            mainHandler.post(() -> finishQuotaProbe(accountId, null));
+            return;
+        }
+        QuotaHelper.Snapshot snapshot = QuotaHelper.parseBridgePayload(json);
+        mainHandler.post(() -> finishQuotaProbe(accountId, snapshot));
+    }
+
+    /** 探针收尾：销毁临时 WebView；读到才落缓存，失败静默保留旧值；泵下一个 */
     private void finishQuotaProbe(long accountId, QuotaHelper.Snapshot snapshot) {
         if (accountId != quotaProbeAccountId) return;
         quotaProbeAccountId = -1;
@@ -4531,53 +4598,51 @@ public class MainActivity extends AppCompatActivity {
             mainHandler.removeCallbacks(quotaTimeoutRunnable);
             quotaTimeoutRunnable = null;
         }
+        destroyQuotaProbeWebView();
         boolean got = snapshot != null && snapshot.found;
         if (got && quotaStore != null) {
             quotaStore.put(accountId, snapshot, System.currentTimeMillis());
-        }
-        if (quotaProbeRestorePause) {
-            quotaProbeRestorePause = false;
-            WebView wv = webViews.get(accountId);
-            if (wv != null && wv != currentWebView) {
-                wv.onPause();
-                wv.setVisibility(View.GONE);
-            }
         }
         if (got) renderAccountsIfIdle();
         pumpQuotaQueue();
     }
 
-    /** 账号被删除（本地删 / 同步删）时清掉它的额度缓存与排队状态 */
+    /** 销毁本轮探针的临时 WebView：先摘引用再逐项防护，重复调用与 null 安全 */
+    private void destroyQuotaProbeWebView() {
+        WebView probe = quotaProbeWebView;
+        quotaProbeWebView = null;
+        if (probe == null) return;
+        try {
+            probe.stopLoading();
+        } catch (Exception ignored) {
+        }
+        try {
+            probe.removeJavascriptInterface("MuseQuota");
+        } catch (Exception ignored) {
+        }
+        try {
+            probe.setWebViewClient(new WebViewClient());
+        } catch (Exception ignored) {
+        }
+        try {
+            probe.destroy();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 账号被删除（本地删 / 同步删）时清掉它的额度缓存、排队状态与进行中的探针 */
     private void purgeQuota(long accountId) {
         if (quotaStore != null) quotaStore.remove(accountId);
         quotaQueue.remove(accountId);
         quotaQueued.remove(accountId);
         if (quotaProbeAccountId == accountId) {
             quotaProbeAccountId = -1;
-            quotaProbeRestorePause = false;
             if (quotaTimeoutRunnable != null) {
                 mainHandler.removeCallbacks(quotaTimeoutRunnable);
                 quotaTimeoutRunnable = null;
             }
+            destroyQuotaProbeWebView();
             pumpQuotaQueue();
-        }
-    }
-
-    private final class MuseQuotaBridge {
-        private final long accountId;
-
-        MuseQuotaBridge(long accountId) {
-            this.accountId = accountId;
-        }
-
-        @JavascriptInterface
-        public void onQuotaResult(String json) {
-            if (json == null || json.length() > 65_536) {
-                mainHandler.post(() -> finishQuotaProbe(accountId, null));
-                return;
-            }
-            QuotaHelper.Snapshot snapshot = QuotaHelper.parseBridgePayload(json);
-            mainHandler.post(() -> finishQuotaProbe(accountId, snapshot));
         }
     }
 
