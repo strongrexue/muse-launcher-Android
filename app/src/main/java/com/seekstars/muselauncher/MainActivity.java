@@ -4294,16 +4294,19 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 悬浮卡点击（debug20）：原装卡点击是在**页内**打开审批面板，不是
-     * 网址跳转——故这里对当前 WebView 执行页内触发脚本（step1 点头部
-     * 头像/状态入口、step2 等面板点「审批」页签），每步结果经 MuseCharm
-     * 桥 onTapStep 回传并打 DiagLog（tap step 前缀），以日志为验收依据。
+     * 悬浮卡点击（debug23）：debug22 的「借用主会话真卡」（点卡后
+     * loadUrl 回主会话再接力点卡）已被用户否决——电脑端旁聊里原装
+     * 卡本来就能点，卡在旁聊页内只是手机布局下没直接渲染。故点卡
+     * 只对**当前旁聊页**执行
+     * CharmHarvestHelper.buildInPageCardTapScript()：先深搜页内真
+     * 卡，找不到就打开左侧抽屉再找，找到后对卡本体派发点击序列，
+     * 走它自己的 handler 在页内弹出审批面板，全程不离开旁聊页。
      */
     private void onThreadStatusCardTap() {
         WebView wv = currentWebView;
         if (wv == null) return;
         if (BuildConfig.DIAG) DiagLog.log("CharmCard", "card tap");
-        wv.evaluateJavascript(CharmHarvestHelper.buildCardTapScript(), null);
+        wv.evaluateJavascript(CharmHarvestHelper.buildInPageCardTapScript(), null);
     }
 
     /**
@@ -4581,7 +4584,7 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
-        /** 悬浮卡点击的页内触发步进回传（debug20）：每步一行 tap step 日志 */
+        /** 悬浮卡页内点击的步进回传（debug23）：每步一行 tap step 日志 */
         @JavascriptInterface
         public void onTapStep(String json) {
             if (json == null || json.length() > 4096) return;

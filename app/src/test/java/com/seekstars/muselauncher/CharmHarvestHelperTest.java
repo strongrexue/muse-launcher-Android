@@ -128,40 +128,88 @@ public class CharmHarvestHelperTest {
     }
 
     @Test
-    public void cardTapScript_stepsAndBridgeReport() {
-        String s = CharmHarvestHelper.buildCardTapScript();
-        // 页内触发：step1点头部头像/状态入口，step2轮询点「审批」/approvals
-        assertTrue(s.contains("[class*=\"status-avatar\"]"));
-        assertTrue(s.contains("[class*=\"avatar\"]"));
-        assertTrue(s.contains("审批"));
-        assertTrue(s.contains("approvals"));
-        assertTrue(s.contains("setInterval"));
+    public void inPageCardTapScript_step1DeepSearchesAndClicksCardItself() {
+        String s = CharmHarvestHelper.buildInPageCardTapScript();
+        // step1：快路径 querySelector + 含 shadow DOM 的 walkAll 深搜（与采集器同口径）
+        assertTrue(s.contains("document.querySelector('[class*=\"status-avatar\"]')"));
+        assertTrue(s.contains("function walkAll(root, out)"));
+        assertTrue(s.contains("n.shadowRoot && n.shadowRoot.children"));
+        assertTrue(s.contains("cls(all[i]).indexOf('status-avatar') >= 0"));
+        // 找不到先不报错（没有 step1 的失败回传），继续 step2 开抽屉
+        assertTrue(!s.contains("report(1, false"));
+        // 对卡本体依次派发真实点击序列（bubbles/cancelable、坐标取中心），再 el.click() 兜底
+        assertTrue(s.contains("['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']"));
+        assertTrue(s.contains("el.dispatchEvent(ev)"));
+        assertTrue(s.contains("bubbles: true, cancelable: true"));
+        assertTrue(s.contains("r.left + r.width / 2"));
+        assertTrue(s.contains("el.click()"));
+        assertTrue(s.contains("report(step, true, brief(el))"));
+        assertTrue(s.contains("clickCard(direct, 1)"));
+        // step1 点中后 step2/3 报 skipped，再由 step4 等面板
+        assertTrue(s.contains("report(2, false, 'skipped')"));
+        assertTrue(s.contains("report(3, false, 'skipped')"));
         // 每步经 MuseCharm 桥 onTapStep 回传（kind=tapStep）
         assertTrue(s.contains("window.MuseCharm.onTapStep"));
         assertTrue(s.contains("kind: 'tapStep'"));
-        assertTrue(s.contains("report(1,"));
-        assertTrue(s.contains("report(2,"));
     }
 
     @Test
-    public void cardTapScript_fallbackAndDumpMode() {
-        String s = CharmHarvestHelper.buildCardTapScript();
-        // debug21 兜底：顶部（top<70、高 ≤72）内含 img/svg 的可点击元素取最靠右
-        assertTrue(s.contains("querySelectorAll('a,button,[role=\"button\"]')"));
-        assertTrue(s.contains("fr.top < 70"));
-        assertTrue(s.contains("fr.height > 72"));
-        assertTrue(s.contains("querySelector('img,svg')"));
-        assertTrue(s.contains("fr.left > bestLeft"));
-        // 成功回传带 brief+rect
-        assertTrue(s.contains("report(1, true, briefRect(target))"));
-        // 倾倒模式：顶部（top<90）可点击元素逐个 step=0 回传，最多 10 条，
-        // 字段为 tag|class前60|文本前16|aria-label前24|w×h@x,y
-        assertTrue(s.contains("report(0, false"));
+    public void inPageCardTapScript_step2FindsDrawerButton() {
+        String s = CharmHarvestHelper.buildInPageCardTapScript();
+        // 语义命中：aria-label/文本含「打开聊天」/「旁聊」/open chat/menu（转小写后比对）
+        assertTrue(s.contains("hay.indexOf('打开聊天') >= 0"));
+        assertTrue(s.contains("hay.indexOf('旁聊') >= 0"));
+        assertTrue(s.contains("hay.indexOf('open chat') >= 0"));
+        assertTrue(s.contains("hay.indexOf('menu') >= 0"));
+        assertTrue(s.contains(".toLowerCase()"));
+        // 位置兜底：左上区域（left<70、top<70）且内含 img/svg 的 button/[role=button]
+        assertTrue(s.contains("r.left < 70 && r.top < 70"));
+        assertTrue(s.contains("hasMedia(b)"));
+        assertTrue(s.contains("e.tagName === 'BUTTON'"));
+        // 找到报 brief+rect；找不到报 no-drawer-btn 且 step3 skipped 后结束
+        assertTrue(s.contains("report(2, true, briefRect(drawerBtn))"));
+        assertTrue(s.contains("report(2, false, 'no-drawer-btn')"));
+    }
+
+    @Test
+    public void inPageCardTapScript_step3PollsAfterDrawerAndDumps() {
+        String s = CharmHarvestHelper.buildInPageCardTapScript();
+        // step3：抽屉打开后轮询约 2.5 秒（10×250ms）再找卡，找到走 clickCard(el, 3)
+        assertTrue(s.contains("function seekDrawerCard(tries)"));
+        assertTrue(s.contains("clickCard(el, 3)"));
+        assertTrue(s.contains("tries >= 10"));
+        // 仍没有：倾倒抽屉区域（左侧 85% 宽内）可点击元素 step=0（只报不点），
+        // 格式 tag|class前60|文本前16|aria-label前24|w×h@x,y，最多 10 条
+        assertTrue(s.contains("(window.innerWidth || 0) * 0.85"));
         assertTrue(s.contains("dumped < 10"));
-        assertTrue(s.contains("dr.top < 90"));
-        assertTrue(s.contains("cls(de).slice(0, 60)"));
-        assertTrue(s.contains(".slice(0, 16)"));
-        assertTrue(s.contains(".slice(0, 24)"));
+        assertTrue(s.contains("report(0, false,"));
+        assertTrue(s.contains("cls(e).slice(0, 60)"));
+        assertTrue(s.contains("normText(e.textContent).slice(0, 16)"));
+        assertTrue(s.contains("normText(aria).slice(0, 24)"));
+        assertTrue(s.contains("report(3, false, 'no-card-after-drawer')"));
+    }
+
+    @Test
+    public void inPageCardTapScript_step4WaitsForApprovalPanel() {
+        String s = CharmHarvestHelper.buildInPageCardTapScript();
+        // step4：点中卡后轮询约 2.5 秒等面板——可见元素文本含「审批」，
+        // 或 role=dialog / [data-state="open"] 的可见弹层
+        assertTrue(s.contains("t.indexOf('审批') >= 0"));
+        assertTrue(s.contains("[role=\"dialog\"],[data-state=\"open\"]"));
+        assertTrue(s.contains("report(4, true, 'panel')"));
+        assertTrue(s.contains("report(4, false, 'panel-timeout')"));
+    }
+
+    @Test
+    public void inPageCardTapScript_hasNoBorrowMainLeftovers() {
+        String s = CharmHarvestHelper.buildInPageCardTapScript();
+        // debug22 借用主会话方案已拆除：脚本不跳转、不回主会话页，
+        // 也不再有 debug21 的顶部图标猜点（bestLeft/最靠右）
+        assertTrue(!s.contains("borrow-main"));
+        assertTrue(!s.contains("loadUrl"));
+        assertTrue(!s.contains("https://muse.ai/"));
+        assertTrue(!s.contains("bestLeft"));
+        assertTrue(!s.contains("report(1, false, 'no-card')"));
     }
 
     @Test
