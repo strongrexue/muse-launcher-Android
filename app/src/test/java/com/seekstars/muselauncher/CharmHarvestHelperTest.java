@@ -142,13 +142,31 @@ public class CharmHarvestHelperTest {
         assertTrue(s.contains("if (tries >= 10)"));
         assertTrue(s.contains("report(1, false, 'card-timeout')"));
         assertTrue(s.contains("seekCard(0)"));
-        // 对卡本体依次派发真实点击序列（bubbles/cancelable、坐标取中心），再 el.click() 兜底
+        // debug30：命中 status-avatar 外框后改点最内层头像——先在容器
+        // 后代里找 video/img（优先 hatch-muse-charm-media），以媒体中心
+        // elementFromPoint 取最内层命中；无媒体找 button/[role=button]，
+        // 再没有才退回容器本身
+        assertTrue(s.contains("function cardClickTarget(card)"));
+        assertTrue(s.contains("walkAll(card, []).slice(1)"));
+        assertTrue(s.contains("e.tagName !== 'VIDEO' && e.tagName !== 'IMG'"));
+        assertTrue(s.contains("cls(e).indexOf('hatch-muse-charm-media') >= 0"));
+        assertTrue(s.contains("media = media || firstMedia"));
+        assertTrue(s.contains("document.elementFromPoint("));
+        assertTrue(s.contains("r.left + r.width / 2, r.top + r.height / 2"));
+        assertTrue(s.contains("isStrictDescendant(card, hit)"));
+        assertTrue(s.contains("b.tagName === 'BUTTON' || role === 'button'"));
+        assertTrue(s.contains("return card;"));
+        // 对最终目标依次派发真实点击序列（bubbles/cancelable、坐标取
+        // 中心），再 el.click() 兜底；detail 带最终目标 tag|class 前 40
+        assertTrue(s.contains("var target = cardClickTarget(el)"));
+        assertTrue(s.contains("fireClickSequence(target)"));
         assertTrue(s.contains("['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']"));
         assertTrue(s.contains("el.dispatchEvent(ev)"));
         assertTrue(s.contains("bubbles: true, cancelable: true"));
         assertTrue(s.contains("r.left + r.width / 2"));
         assertTrue(s.contains("el.click()"));
-        assertTrue(s.contains("report(step, true, brief(el))"));
+        assertTrue(s.contains(
+                "report(step, true, (target.tagName || '') + '|' + cls(target).slice(0, 40))"));
         // debug29：主流程改由 seekCard 轮询命中后 clickCard(el, 1)
         assertTrue(s.contains("if (el) { clickCard(el, 1); return; }"));
         // step1 点中后 step2/3 报 skipped，再由 step4 等面板

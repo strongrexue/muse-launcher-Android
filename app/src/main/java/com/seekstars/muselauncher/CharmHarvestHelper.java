@@ -74,15 +74,20 @@ public final class CharmHarvestHelper {
 
     /**
      * 悬浮卡点击的页内触发脚本（debug24 立框架，debug29 改 step1
-     * 轮询）：用户点悬浮卡时宿主对**当前旁聊页**执行本脚本，全程不
-     * 离开旁聊页——
+     * 轮询，debug30 改点卡内层）：用户点悬浮卡时宿主对**当前旁聊页**
+     * 执行本脚本，全程不离开旁聊页——
      * step1：全页深搜原装卡（快路径 querySelector + 含 shadow DOM
      * 的 walkAll 慢路径，与采集器找卡同口径）；debug29 起改轮询：
      * 宿主刚切宽布局时页面要重排、卡不会立刻出现，故最多约 3 秒、
-     * 每 300ms 重搜一次，出现就对**卡元素本体**依次 dispatch
+     * 每 300ms 重搜一次。debug30 起命中外层 status-avatar 容器后，
+     * 不再直接点容器（真机证明显式 click 只向上冒泡、到不了挂在
+     * 内层头像上的处理）：先找容器内 video/img 媒体（优先
+     * hatch-muse-charm-media），以其中心点 elementFromPoint 取最
+     * 内层命中元素为目标；无媒体则找 button/[role=button] 后代，
+     * 再没有才退回容器。对最终目标依次 dispatch
      * pointerdown→mousedown→pointerup→mouseup→click（bubbles/
      * cancelable，坐标取元素中心），再调 el.click() 兜底，报
-     * step=1 ok=true detail=brief(卡元素)，step2/3 报 skipped，
+     * step=1 ok=true detail=最终目标 tag|class 前 40，step2/3 报 skipped，
      * 再走 step4；全程无卡报 step=1 ok=false detail=card-timeout
      * （宿主据此回滚面板模式），然后仍走下面的 step2/3 兜底；
      * step2：只测绘不点击——枚举顶部栏（rect.top&lt;64 且高≤72）与
@@ -279,9 +284,49 @@ public final class CharmHarvestHelper {
         sb.append("    for (var i = 0; i < types.length; i++) fire(el, types[i]);\n");
         sb.append("    try { el.click(); } catch (e) {}\n");
         sb.append("  }\n");
+        sb.append("  function isStrictDescendant(root, el) {\n");
+        sb.append("    var n = el;\n");
+        sb.append("    while (n && n !== root) n = n.parentElement;\n");
+        sb.append("    return !!n && el !== root;\n");
+        sb.append("  }\n");
+        sb.append("  // debug30：status-avatar 是撑满的 flex 外框，面板点击处理挂在\n");
+        sb.append("  // 内层头像上；对容器派发 click 只向上冒泡、传不到内层。优先以\n");
+        sb.append("  // 媒体中心点 elementFromPoint 取最内层命中元素；命中若落回容器\n");
+        sb.append("  // 本身/容器外（媒体 pointer-events:none、shadow 重定向等），退回\n");
+        sb.append("  // 媒体元素本身，保证事件从内层向上冒泡。无媒体再找按钮后代。\n");
+        sb.append("  function cardClickTarget(card) {\n");
+        sb.append("    var all = walkAll(card, []).slice(1);\n");
+        sb.append("    var media = null, firstMedia = null;\n");
+        sb.append("    for (var i = 0; i < all.length; i++) {\n");
+        sb.append("      var e = all[i];\n");
+        sb.append("      if (e.tagName !== 'VIDEO' && e.tagName !== 'IMG') continue;\n");
+        sb.append("      if (!firstMedia) firstMedia = e;\n");
+        sb.append("      if (cls(e).indexOf('hatch-muse-charm-media') >= 0) { media = e; break; }\n");
+        sb.append("    }\n");
+        sb.append("    media = media || firstMedia;\n");
+        sb.append("    if (media) {\n");
+        sb.append("      var r = rectOf(media);\n");
+        sb.append("      if (r && r.width > 0 && r.height > 0) {\n");
+        sb.append("        try {\n");
+        sb.append("          var hit = document.elementFromPoint(\n");
+        sb.append("            r.left + r.width / 2, r.top + r.height / 2);\n");
+        sb.append("          if (hit && isStrictDescendant(card, hit)) return hit;\n");
+        sb.append("        } catch (err) {}\n");
+        sb.append("      }\n");
+        sb.append("      return media;\n");
+        sb.append("    }\n");
+        sb.append("    for (var j = 0; j < all.length; j++) {\n");
+        sb.append("      var b = all[j];\n");
+        sb.append("      var role = '';\n");
+        sb.append("      try { role = b.getAttribute ? (b.getAttribute('role') || '') : ''; } catch (err) {}\n");
+        sb.append("      if (b.tagName === 'BUTTON' || role === 'button') return b;\n");
+        sb.append("    }\n");
+        sb.append("    return card;\n");
+        sb.append("  }\n");
         sb.append("  function clickCard(el, step) {\n");
-        sb.append("    fireClickSequence(el);\n");
-        sb.append("    report(step, true, brief(el));\n");
+        sb.append("    var target = cardClickTarget(el);\n");
+        sb.append("    fireClickSequence(target);\n");
+        sb.append("    report(step, true, (target.tagName || '') + '|' + cls(target).slice(0, 40));\n");
         sb.append("    if (step === 1) { report(2, false, 'skipped'); report(3, false, 'skipped'); }\n");
         sb.append("    waitPanel(0);\n");
         sb.append("  }\n");
@@ -300,7 +345,7 @@ public final class CharmHarvestHelper {
         sb.append("  }\n");
         sb.append("  // 主流程 step1（debug29 改轮询）：宿主刚把页面切到宽布局时页面\n");
         sb.append("  // 需要重排渲染，原装卡不会立刻出现——最多约 3 秒、每 300ms 深搜\n");
-        sb.append("  // 一次，出现即点卡本体走 step4；全程无卡报 step1 card-timeout\n");
+        sb.append("  // 一次，出现即点卡内层头像走 step4；全程无卡报 step1 card-timeout\n");
         sb.append("  // （宿主据此回滚面板模式），然后仍走 step2/3 兜底\n");
         sb.append("  function seekCard(tries) {\n");
         sb.append("    var el = findCard();\n");
