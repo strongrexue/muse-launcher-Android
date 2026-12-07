@@ -144,6 +144,9 @@ public class CharmHarvestStoreTest {
                         + "\"taskText\":\"\",\"nativeCard\":true,\"iw\":1280,"
                         + "\"panelOpen\":true,\"panelRectL\":880,\"panelRectT\":0,"
                         + "\"panelRectW\":400,\"panelRectH\":866,"
+                        + "\"panelTabs\":5,\"panelTabL\":900,\"panelTabT\":120,"
+                        + "\"panelTabW\":64,\"panelTabH\":40,"
+                        + "\"panelScrollBefore\":640,\"panelScrollAfter\":0,"
                         + "\"url\":\"https://muse.ai/thread/abc\"}");
         assertNotNull(panel);
         assertTrue(panel.panelOpen);
@@ -151,6 +154,17 @@ public class CharmHarvestStoreTest {
         assertEquals(0, panel.panelRectT);
         assertEquals(400, panel.panelRectW);
         assertEquals(866, panel.panelRectH);
+        // debug31：页签检出 + 首个页签 rect + 滚顶前后完整解析
+        assertEquals(5, panel.panelTabs);
+        assertEquals(900, panel.panelTabL);
+        assertEquals(120, panel.panelTabT);
+        assertEquals(64, panel.panelTabW);
+        assertEquals(40, panel.panelTabH);
+        assertEquals(640, panel.panelScrollBefore);
+        assertEquals(0, panel.panelScrollAfter);
+        // 旧脚本不带 debug31 字段 → 缺省全 0
+        assertEquals(0, wide.panelTabs);
+        assertEquals(0, wide.panelScrollBefore);
 
         // working 缺失/非布尔 → 拒绝（避免把坏消息当空闲）
         assertNull(CharmHarvestStore.parseActivityJson(

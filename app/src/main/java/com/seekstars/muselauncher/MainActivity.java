@@ -4892,10 +4892,18 @@ public class MainActivity extends AppCompatActivity {
                 boolean panelFlipped = prev == null
                         ? ev.panelOpen : prev.panelOpen != ev.panelOpen;
                 if (BuildConfig.DIAG && evTid != null && panelFlipped) {
+                    // debug31：open 行带页签检出与滚顶前后值，对账头部在不在
                     DiagLog.log("CharmCard", "panel " + (ev.panelOpen ? "open" : "closed")
                             + " acct=" + accountId
                             + " rect=" + ev.panelRectL + "," + ev.panelRectT
-                            + " " + ev.panelRectW + "x" + ev.panelRectH);
+                            + " " + ev.panelRectW + "x" + ev.panelRectH
+                            + (ev.panelOpen
+                                    ? " tabs=" + ev.panelTabs
+                                            + " tabRect=" + ev.panelTabL + "," + ev.panelTabT
+                                            + " " + ev.panelTabW + "x" + ev.panelTabH
+                                            + " scroll=" + ev.panelScrollBefore
+                                            + "->" + ev.panelScrollAfter
+                                    : ""));
                 }
                 // debug29 面板模式联动（仅当前账号的当前页）：面板打开 →
                 // 取景放大；面板关闭 → 退出面板模式恢复布局。关闭只在

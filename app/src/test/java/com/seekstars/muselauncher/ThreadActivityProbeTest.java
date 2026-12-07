@@ -78,7 +78,7 @@ public class ThreadActivityProbeTest {
         // debug29：面板判据——弹层文本同含「预定任务」+「审批」，或
         // role=dialog 含「预定任务」；弹层定位 fixed/absolute（class
         // token 或 computed）；命中取面积最小者并带出 rect
-        assertTrue(s.contains("function panelInfo()"));
+        assertTrue(s.contains("function panelInfo(iw)"));
         assertTrue(s.contains("txt.indexOf('预定任务')"));
         assertTrue(s.contains("txt.indexOf('审批')"));
         assertTrue(s.contains("e.getAttribute('role') === 'dialog'"));
@@ -86,7 +86,7 @@ public class ThreadActivityProbeTest {
         assertTrue(s.contains("' fixed '"));
         assertTrue(s.contains("getComputedStyle"));
         assertTrue(s.contains("area < bestArea"));
-        assertTrue(s.contains("Math.round(best.left)"));
+        assertTrue(s.contains("Math.round(or.left)"));
         // panelOpen 进签名（翻转才发）与回传体；rect 四字段齐全
         assertTrue(s.contains("(po ? '1' : '0')"));
         assertTrue(s.contains("panelOpen: po"));
@@ -94,6 +94,35 @@ public class ThreadActivityProbeTest {
         assertTrue(s.contains("panelRectT: panel ? panel.t : 0"));
         assertTrue(s.contains("panelRectW: panel ? panel.w : 0"));
         assertTrue(s.contains("panelRectH: panel ? panel.h : 0"));
+    }
+
+    @Test
+    public void script_panelHeaderVisibilityDebug31() {
+        String s = ThreadActivityProbe.buildStartScript();
+        // 误报收紧：仅宽布局判定面板打开（窄 iw 聊天文本不误报）
+        assertTrue(s.contains("function panelInfo(iw)"));
+        assertTrue(s.contains("iw < 768"));
+        assertTrue(s.contains("var panel = panelInfo(iw)"));
+        // rect 爬最外层容器：parentElement 上爬 + inset-y-0 识别 + 宽度上限
+        assertTrue(s.contains("function panelOuter(innerEl, innerRect)"));
+        assertTrue(s.contains("innerEl.parentElement"));
+        assertTrue(s.contains("' inset-y-0 '"));
+        assertTrue(s.contains("innerRect.width * 1.6"));
+        // 打开跳变滚顶一次：wasPanelOpen 门控 + scrollTop 置 0
+        assertTrue(s.contains("function scrollPanelToTop(root)"));
+        assertTrue(s.contains("if (po && !wasPanelOpen)"));
+        assertTrue(s.contains("nodes[k].scrollTop = 0"));
+        assertTrue(s.contains("wasPanelOpen = po"));
+        // 页签检测：role=tab / aria-label 页签词 / 短文本精确命中
+        assertTrue(s.contains("function findTabs(root)"));
+        assertTrue(s.contains("role === 'tab'"));
+        assertTrue(s.contains("TAB_RE"));
+        assertTrue(s.contains("动态|审批|预定任务|身份|邮箱"));
+        // 回传字段：tabs + 首个页签 rect + 滚顶前后
+        assertTrue(s.contains("panelTabs: panel ? panel.tabs : 0"));
+        assertTrue(s.contains("panelTabL: panel ? panel.tabL : 0"));
+        assertTrue(s.contains("panelScrollBefore: lastPanelScrollBefore"));
+        assertTrue(s.contains("panelScrollAfter: lastPanelScrollAfter"));
     }
 
     @Test

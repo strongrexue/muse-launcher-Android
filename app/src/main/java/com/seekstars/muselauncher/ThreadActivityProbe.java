@@ -10,7 +10,7 @@ package com.seekstars.muselauncher;
  * 本脚本每秒只读检查一次页面，把 {working, taskText, nativeCard, iw} 经
  * MuseCharm 桥回传宿主，驱动原生悬浮卡的忙闲切换。iw = 页面
  * window.innerWidth（debug25 加报）：宿主给旁聊页上宽布局后，用它在
- * DIAG 日志里确认布局宽度真的到了目标宽（现 1024）、真卡是否随之出现。
+ * DIAG 日志里确认布局宽度真的到了目标宽（现 1280）、真卡是否随之出现。
  *
  * 判定口径：
  * - 任务胶囊：class 含 bg-fill-blur-thick 且 rounded-full、文本非空，
@@ -21,22 +21,32 @@ package com.seekstars.muselauncher;
  *   或文本含 停止|Stop 且可见）→ working=true、taskText 为空；
  * - nativeCard：页面里存在 class 含 status-avatar 的元素（平台哪天自己
  *   渲染了卡，原生悬浮卡靠这条让位）；
- * - panelOpen（debug29）：状态屏面板是否打开——存在可见的
- *   fixed/absolute 弹层（class token 或 computed position 判定）且其
- *   文本同时含「预定任务」与「审批」，或存在可见的 role=dialog 弹层
- *   且其文本含「预定任务」。命中多个时取面积最小的一个作面板容器
- *   （全屏遮罩之类的大包装层同样含关键词，取最小才框得住面板本
- *   体），其 getBoundingClientRect（CSS px）随回传带出（panelRectL/
- *   T/W/H），供宿主做取景放大。宿主靠 panelOpen 的开→关跳变退出
- *   面板模式。
+ * - panelOpen（debug29，debug31 收紧）：状态屏面板是否打开——仅在
+ *   宽布局（iw>=768）下判定（窄布局聊天内容含「预定任务+审批」文本
+ *   会误报，debug30 真机 iw=355 误报过）；存在可见的 fixed/absolute
+ *   弹层（class token 或 computed position 判定）且其文本同时含
+ *   「预定任务」与「审批」，或存在可见的 role=dialog 弹层且其文本
+ *   含「预定任务」。命中多个时先取面积最小的一个定位面板本体，再
+ *   向上爬到仍属面板的最外层容器（absolute inset-y-0 end-0 那层，
+ *   宽度不显著变大、左缘不显著左移的祖先）取其 rect（CSS px）随
+ *   回传带出（panelRectL/T/W/H），供宿主取景放大——取最小命中会把
+ *   头像头/页签栏裁在框外（debug30 真机只见活动列表）。宿主靠
+ *   panelOpen 的开→关跳变退出面板模式。
+ * - 面板滚顶（debug31）：panelOpen 由关→开跳变的那一 tick，把面板
+ *   容器及内部可滚后代的 scrollTop 置 0 一次（面板打开时内容常停
+ *   在列表中段，头像头/页签栏被滚出视口），之后不再干预用户滚动。
+ *   这是本脚本唯一的页面写入，其余全程只读。回传另带页签检测
+ *   （panelTabs + 首个页签 rect）与滚顶前/后最大 scrollTop
+ *   （panelScrollBefore/After），供 DIAG 对账头部到底在不在。
  *
  * 回传纪律：状态签名（working|taskText|nativeCard|threadId|iw|
  * panelOpen）变化才发，另加 15 秒心跳防丢；SPA 切到别的旁聊会因
  * threadId 入签名自动重发，宽布局开/关引起 innerWidth 变化也会因
  * iw 入签名立即重发。面板 rect 不入签名（打开瞬间的动画会让 rect
  * 抖动，避免连发；rect 随 panelOpen 翻转的那一发带出即可）。
- * 非真实旁聊页（主页、/thread/new 等）永不回传。脚本全程只读，不改
- * 页面 DOM/样式，与 TaskProbeHelper 同性质。
+ * 非真实旁聊页（主页、/thread/new 等）永不回传。脚本除面板打开
+ * 瞬间滚顶一次外全程只读，不改页面 DOM/样式，与 TaskProbeHelper
+ * 同性质。
  *
  * 注入落点：MainActivity.onPageFinished 既有同步点，所有 muse.ai 页面
  * 都注入；脚本内部以 location.pathname 自检，非旁聊页仅保留 1 秒一次
@@ -44,7 +54,7 @@ package com.seekstars.muselauncher;
  */
 public final class ThreadActivityProbe {
 
-    public static final String SCRIPT_VERSION = "1.1-launcher";
+    public static final String SCRIPT_VERSION = "1.2-launcher";
 
     private ThreadActivityProbe() {
     }
@@ -63,7 +73,7 @@ public final class ThreadActivityProbe {
         sb.append("(function () {\n");
         sb.append("  'use strict';\n");
         sb.append("\n");
-        sb.append("  var VERSION = '1.1-launcher';\n");
+        sb.append("  var VERSION = '1.2-launcher';\n");
         sb.append("  if (window.__museThreadActivity && window.__museThreadActivity.version === VERSION) {\n");
         sb.append("    return;\n");
         sb.append("  }\n");
@@ -79,6 +89,9 @@ public final class ThreadActivityProbe {
         sb.append("  var timer = null;\n");
         sb.append("  var lastSig = '';\n");
         sb.append("  var lastSentAt = 0;\n");
+        sb.append("  var wasPanelOpen = false;\n");
+        sb.append("  var lastPanelScrollBefore = 0;\n");
+        sb.append("  var lastPanelScrollAfter = 0;\n");
         sb.append("\n");
         sb.append("  function norm(s) {\n");
         sb.append("    return (s || '').replace(/\\s+/g, ' ').trim();\n");
@@ -173,14 +186,109 @@ public final class ThreadActivityProbe {
         sb.append("    return false;\n");
         sb.append("  }\n");
         sb.append("\n");
-        sb.append("  // 状态屏面板检测（debug29）：可见弹层文本同时含「预定任务」+「审批」，\n");
-        sb.append("  // 或 role=dialog 可见弹层含「预定任务」；命中多个取面积最小者为面板\n");
-        sb.append("  // 容器，返回其 rect（CSS px）；无命中返回 null\n");
-        sb.append("  function panelInfo() {\n");
+        sb.append("  // 页签词（debug31 页签检测：role=tab 或 aria-label/短文本命中）\n");
+        sb.append("  var TAB_RE = /动态|审批|预定任务|身份|邮箱|Activity|Approvals|Upcoming|Identity|Mail/;\n");
+        sb.append("  var TAB_EXACT_RE = /^(动态|审批|预定任务|身份|邮箱|Activity|Approvals|Upcoming|Identity|Mail)$/;\n");
+        sb.append("\n");
+        sb.append("  // 在面板容器内数页签：role=tab、或带页签词 aria-label 的可点元素、\n");
+        sb.append("  // 或文本恰为页签词的短元素；返回个数与首个页签 rect\n");
+        sb.append("  function findTabs(root) {\n");
+        sb.append("    var out = { n: 0, l: 0, t: 0, w: 0, h: 0 };\n");
+        sb.append("    var all;\n");
+        sb.append("    try { all = root.querySelectorAll('*'); } catch (e) { return out; }\n");
+        sb.append("    for (var i = 0; i < all.length; i++) {\n");
+        sb.append("      var e = all[i];\n");
+        sb.append("      var role = '';\n");
+        sb.append("      var lbl = '';\n");
+        sb.append("      try {\n");
+        sb.append("        role = e.getAttribute('role') || '';\n");
+        sb.append("        lbl = norm(e.getAttribute('aria-label') || '');\n");
+        sb.append("      } catch (err) {}\n");
+        sb.append("      var isTab = role === 'tab';\n");
+        sb.append("      if (!isTab && lbl && TAB_RE.test(lbl)\n");
+        sb.append("          && (e.tagName === 'BUTTON' || role === 'button' || role === 'tab')) isTab = true;\n");
+        sb.append("      if (!isTab) {\n");
+        sb.append("        var t = norm(e.textContent);\n");
+        sb.append("        if (t && t.length <= 12 && TAB_EXACT_RE.test(t)) isTab = true;\n");
+        sb.append("      }\n");
+        sb.append("      if (!isTab || !isVisibleEl(e)) continue;\n");
+        sb.append("      var r = e.getBoundingClientRect();\n");
+        sb.append("      if (out.n === 0) {\n");
+        sb.append("        out.l = Math.round(r.left); out.t = Math.round(r.top);\n");
+        sb.append("        out.w = Math.round(r.width); out.h = Math.round(r.height);\n");
+        sb.append("      }\n");
+        sb.append("      out.n++;\n");
+        sb.append("    }\n");
+        sb.append("    return out;\n");
+        sb.append("  }\n");
+        sb.append("\n");
+        sb.append("  // 面板滚顶（debug31）：容器本体 + 内部后代里 scrollTop>0 的一律\n");
+        sb.append("  // 置 0，只在打开跳变时调一次；返回滚前/滚后最大 scrollTop\n");
+        sb.append("  function scrollPanelToTop(root) {\n");
+        sb.append("    var before = 0;\n");
+        sb.append("    var after = 0;\n");
+        sb.append("    var nodes = [root];\n");
+        sb.append("    try {\n");
+        sb.append("      var desc = root.querySelectorAll('*');\n");
+        sb.append("      for (var i = 0; i < desc.length; i++) nodes.push(desc[i]);\n");
+        sb.append("    } catch (e) {}\n");
+        sb.append("    for (var j = 0; j < nodes.length; j++) {\n");
+        sb.append("      var st = nodes[j].scrollTop || 0;\n");
+        sb.append("      if (st > before) before = st;\n");
+        sb.append("    }\n");
+        sb.append("    for (var k = 0; k < nodes.length; k++) {\n");
+        sb.append("      try { if ((nodes[k].scrollTop || 0) > 0) nodes[k].scrollTop = 0; } catch (e) {}\n");
+        sb.append("    }\n");
+        sb.append("    for (var m = 0; m < nodes.length; m++) {\n");
+        sb.append("      var st2 = nodes[m].scrollTop || 0;\n");
+        sb.append("      if (st2 > after) after = st2;\n");
+        sb.append("    }\n");
+        sb.append("    return { before: Math.round(before), after: Math.round(after) };\n");
+        sb.append("  }\n");
+        sb.append("\n");
+        sb.append("  // 从最小命中向上爬到仍属面板的最外层容器（debug31）：祖先宽度\n");
+        sb.append("  // 不显著变大、左缘不显著左移才继续爬；其中定位为弹层\n");
+        sb.append("  // （fixed/absolute/inset-y-0/dialog）的记为外层候选。爬到全屏\n");
+        sb.append("  // 包装层（宽超限或左缘大移）即停，取最后的外层候选 rect，\n");
+        sb.append("  // 无候选退回最小命中本身\n");
+        sb.append("  function panelOuter(innerEl, innerRect) {\n");
+        sb.append("    var outerEl = innerEl;\n");
+        sb.append("    var outerRect = innerRect;\n");
+        sb.append("    var maxW = Math.max(innerRect.width * 1.6, innerRect.width + 120);\n");
+        sb.append("    var cur = innerEl.parentElement;\n");
+        sb.append("    var depth = 0;\n");
+        sb.append("    while (cur && depth < 8) {\n");
+        sb.append("      depth++;\n");
+        sb.append("      var r = null;\n");
+        sb.append("      try { r = cur.getBoundingClientRect(); } catch (e) {}\n");
+        sb.append("      if (!r || r.width <= 0 || r.height <= 0) break;\n");
+        sb.append("      if (r.width > maxW) break;\n");
+        sb.append("      if (r.left < innerRect.left - 120) break;\n");
+        sb.append("      if (r.width < innerRect.width - 2) break;\n");
+        sb.append("      if (r.height < innerRect.height * 0.9) break;\n");
+        sb.append("      var c = ' ' + cls(cur) + ' ';\n");
+        sb.append("      var isDlg = false;\n");
+        sb.append("      try { isDlg = cur.getAttribute('role') === 'dialog'; } catch (err) {}\n");
+        sb.append("      if (isDlg || isOverlayPos(cur) || c.indexOf(' inset-y-0 ') >= 0) {\n");
+        sb.append("        outerEl = cur;\n");
+        sb.append("        outerRect = r;\n");
+        sb.append("      }\n");
+        sb.append("      cur = cur.parentElement;\n");
+        sb.append("    }\n");
+        sb.append("    return { el: outerEl, rect: outerRect };\n");
+        sb.append("  }\n");
+        sb.append("\n");
+        sb.append("  // 状态屏面板检测（debug29，debug31 收紧+外层 rect+页签）：仅宽\n");
+        sb.append("  // 布局（iw>=768）判定；可见弹层文本同时含「预定任务」+「审批」，\n");
+        sb.append("  // 或 role=dialog 可见弹层含「预定任务」；先取面积最小命中定位\n");
+        sb.append("  // 本体，再爬最外层容器取 rect 并在其中数页签；无命中返回 null\n");
+        sb.append("  function panelInfo(iw) {\n");
+        sb.append("    if (!iw || iw < 768) return null;\n");
         sb.append("    var cands;\n");
         sb.append("    try {\n");
         sb.append("      cands = document.querySelectorAll('[role=\"dialog\"], [data-state=\"open\"], [class*=\"fixed\"], [class*=\"absolute\"]');\n");
         sb.append("    } catch (e) { return null; }\n");
+        sb.append("    var bestEl = null;\n");
         sb.append("    var best = null;\n");
         sb.append("    var bestArea = Infinity;\n");
         sb.append("    for (var i = 0; i < cands.length; i++) {\n");
@@ -197,11 +305,15 @@ public final class ThreadActivityProbe {
         sb.append("        if (!isOverlayPos(e)) continue;\n");
         sb.append("      }\n");
         sb.append("      var area = r.width * r.height;\n");
-        sb.append("      if (area < bestArea) { bestArea = area; best = r; }\n");
+        sb.append("      if (area < bestArea) { bestArea = area; best = r; bestEl = e; }\n");
         sb.append("    }\n");
-        sb.append("    if (!best) return null;\n");
-        sb.append("    return { l: Math.round(best.left), t: Math.round(best.top),\n");
-        sb.append("      w: Math.round(best.width), h: Math.round(best.height) };\n");
+        sb.append("    if (!bestEl) return null;\n");
+        sb.append("    var outer = panelOuter(bestEl, best);\n");
+        sb.append("    var tabs = findTabs(outer.el);\n");
+        sb.append("    var or = outer.rect;\n");
+        sb.append("    return { el: outer.el, l: Math.round(or.left), t: Math.round(or.top),\n");
+        sb.append("      w: Math.round(or.width), h: Math.round(or.height),\n");
+        sb.append("      tabs: tabs.n, tabL: tabs.l, tabT: tabs.t, tabW: tabs.w, tabH: tabs.h };\n");
         sb.append("  }\n");
         sb.append("\n");
         sb.append("  function tick() {\n");
@@ -214,8 +326,14 @@ public final class ThreadActivityProbe {
         sb.append("    else if (hasStopButton()) working = true;\n");
         sb.append("    var nc = nativeCardPresent();\n");
         sb.append("    var iw = window.innerWidth || 0;\n");
-        sb.append("    var panel = panelInfo();\n");
+        sb.append("    var panel = panelInfo(iw);\n");
         sb.append("    var po = !!panel;\n");
+        sb.append("    if (po && !wasPanelOpen) {\n");
+        sb.append("      var sc = scrollPanelToTop(panel.el);\n");
+        sb.append("      lastPanelScrollBefore = sc.before;\n");
+        sb.append("      lastPanelScrollAfter = sc.after;\n");
+        sb.append("    }\n");
+        sb.append("    wasPanelOpen = po;\n");
         sb.append("    var sig = (working ? '1' : '0') + '|' + (taskText || '') + '|' + (nc ? '1' : '0') + '|' + id + '|' + iw + '|' + (po ? '1' : '0');\n");
         sb.append("    var now = Date.now();\n");
         sb.append("    if (sig !== lastSig || now - lastSentAt >= HEARTBEAT_MS) {\n");
@@ -224,13 +342,19 @@ public final class ThreadActivityProbe {
         sb.append("      emit({ working: working, taskText: taskText, nativeCard: nc, iw: iw,\n");
         sb.append("        panelOpen: po,\n");
         sb.append("        panelRectL: panel ? panel.l : 0, panelRectT: panel ? panel.t : 0,\n");
-        sb.append("        panelRectW: panel ? panel.w : 0, panelRectH: panel ? panel.h : 0 });\n");
+        sb.append("        panelRectW: panel ? panel.w : 0, panelRectH: panel ? panel.h : 0,\n");
+        sb.append("        panelTabs: panel ? panel.tabs : 0,\n");
+        sb.append("        panelTabL: panel ? panel.tabL : 0, panelTabT: panel ? panel.tabT : 0,\n");
+        sb.append("        panelTabW: panel ? panel.tabW : 0, panelTabH: panel ? panel.tabH : 0,\n");
+        sb.append("        panelScrollBefore: lastPanelScrollBefore,\n");
+        sb.append("        panelScrollAfter: lastPanelScrollAfter });\n");
         sb.append("    }\n");
         sb.append("  }\n");
         sb.append("\n");
         sb.append("  function start() {\n");
         sb.append("    if (running) return;\n");
         sb.append("    running = true;\n");
+        sb.append("    wasPanelOpen = false;\n");
         sb.append("    lastSig = '';\n");
         sb.append("    lastSentAt = 0;\n");
         sb.append("    timer = setInterval(tick, TICK_MS);\n");

@@ -187,6 +187,15 @@ public final class CharmHarvestStore {
         public final int panelRectT;
         public final int panelRectW;
         public final int panelRectH;
+        /** 面板内检出的页签个数与首个页签 rect（debug31 诊断；旧脚本时全 0） */
+        public final int panelTabs;
+        public final int panelTabL;
+        public final int panelTabT;
+        public final int panelTabW;
+        public final int panelTabH;
+        /** 面板打开滚顶前/后最大 scrollTop（debug31 诊断；旧脚本时全 0） */
+        public final int panelScrollBefore;
+        public final int panelScrollAfter;
 
         ParsedActivity(boolean working, String taskText, boolean nativeCard, String url) {
             this(working, taskText, nativeCard, url, 0);
@@ -200,6 +209,17 @@ public final class CharmHarvestStore {
         ParsedActivity(boolean working, String taskText, boolean nativeCard, String url,
                        int innerWidth, boolean panelOpen,
                        int panelRectL, int panelRectT, int panelRectW, int panelRectH) {
+            this(working, taskText, nativeCard, url, innerWidth, panelOpen,
+                    panelRectL, panelRectT, panelRectW, panelRectH,
+                    0, 0, 0, 0, 0, 0, 0);
+        }
+
+        ParsedActivity(boolean working, String taskText, boolean nativeCard, String url,
+                       int innerWidth, boolean panelOpen,
+                       int panelRectL, int panelRectT, int panelRectW, int panelRectH,
+                       int panelTabs, int panelTabL, int panelTabT,
+                       int panelTabW, int panelTabH,
+                       int panelScrollBefore, int panelScrollAfter) {
             this.working = working;
             this.taskText = taskText == null ? "" : taskText;
             this.nativeCard = nativeCard;
@@ -210,6 +230,13 @@ public final class CharmHarvestStore {
             this.panelRectT = panelRectT;
             this.panelRectW = panelRectW;
             this.panelRectH = panelRectH;
+            this.panelTabs = panelTabs;
+            this.panelTabL = panelTabL;
+            this.panelTabT = panelTabT;
+            this.panelTabW = panelTabW;
+            this.panelTabH = panelTabH;
+            this.panelScrollBefore = panelScrollBefore;
+            this.panelScrollAfter = panelScrollAfter;
         }
     }
 
@@ -266,22 +293,29 @@ public final class CharmHarvestStore {
         if (obj == null) return null;
         Object working = obj.opt("working");
         if (!(working instanceof Boolean)) return null;
-        Object iw = obj.opt("iw");
-        Object prL = obj.opt("panelRectL");
-        Object prT = obj.opt("panelRectT");
-        Object prW = obj.opt("panelRectW");
-        Object prH = obj.opt("panelRectH");
         return new ParsedActivity(
                 (Boolean) working,
                 optStringStrict(obj, "taskText"),
                 Boolean.TRUE.equals(obj.opt("nativeCard")),
                 optStringStrict(obj, "url"),
-                iw instanceof Number ? ((Number) iw).intValue() : 0,
+                optInt(obj, "iw"),
                 Boolean.TRUE.equals(obj.opt("panelOpen")),
-                prL instanceof Number ? ((Number) prL).intValue() : 0,
-                prT instanceof Number ? ((Number) prT).intValue() : 0,
-                prW instanceof Number ? ((Number) prW).intValue() : 0,
-                prH instanceof Number ? ((Number) prH).intValue() : 0);
+                optInt(obj, "panelRectL"),
+                optInt(obj, "panelRectT"),
+                optInt(obj, "panelRectW"),
+                optInt(obj, "panelRectH"),
+                optInt(obj, "panelTabs"),
+                optInt(obj, "panelTabL"),
+                optInt(obj, "panelTabT"),
+                optInt(obj, "panelTabW"),
+                optInt(obj, "panelTabH"),
+                optInt(obj, "panelScrollBefore"),
+                optInt(obj, "panelScrollAfter"));
+    }
+
+    private static int optInt(JSONObject obj, String key) {
+        Object v = obj.opt(key);
+        return v instanceof Number ? ((Number) v).intValue() : 0;
     }
 
     static JSONObject parseCharmObject(String json, String kind) {
