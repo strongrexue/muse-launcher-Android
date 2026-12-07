@@ -206,6 +206,84 @@ public class WideLayoutHelperTest {
         assertEquals(0f, WideLayoutHelper.frameTranslation(880, s, 0f), 0.0f);
     }
 
+    // ---------- debug32 取景自校正：并集 rect + 重取景判定 ----------
+
+    @Test
+    public void frameRectUnion_tabInsideWithHeaderRoomKeepsPanel() {
+        // 真机形态：panel 920,0 360x3120，首个页签在 944,220——
+        // tabT-panelT=220 恰为头部预留，上缘不推高、并集=panel 本身
+        WideLayoutHelper.FrameRect fr = WideLayoutHelper.frameRectUnion(
+                920, 0, 360, 3120, 5, 944, 220, 62, 48);
+        assertEquals(920, fr.l);
+        assertEquals(0, fr.t);
+        assertEquals(360, fr.w);
+        assertEquals(3120, fr.h);
+    }
+
+    @Test
+    public void frameRectUnion_tabAbovePanelExtendsTopWithReserve() {
+        // 页签在 panel rect 上方（panel 只框到列表）：上缘抬到
+        // tabT-预留，把头像+名字一并框进来
+        WideLayoutHelper.FrameRect fr = WideLayoutHelper.frameRectUnion(
+                920, 300, 360, 900, 5, 944, 80, 62, 48);
+        assertEquals(920, fr.l);
+        assertEquals(80 - WideLayoutHelper.FRAME_HEADER_RESERVE_CSS, fr.t);
+        assertEquals(360, fr.w);
+        assertEquals(1200 - fr.t, fr.h);
+    }
+
+    @Test
+    public void frameRectUnion_tabLeftOfPanelExtendsLeft() {
+        // 页签栏在 panel 左侧（桌面两栏形态）：左缘取页签、宽取并集
+        WideLayoutHelper.FrameRect fr = WideLayoutHelper.frameRectUnion(
+                920, 0, 360, 900, 5, 700, 220, 62, 48);
+        assertEquals(700, fr.l);
+        assertEquals(0, fr.t);
+        assertEquals(1280 - 700, fr.w);
+        assertEquals(900, fr.h);
+    }
+
+    @Test
+    public void frameRectUnion_noTabOrFarTabKeepsPanel() {
+        // 无页签 / 页签无效 → panel 原样
+        WideLayoutHelper.FrameRect fr = WideLayoutHelper.frameRectUnion(
+                920, 0, 360, 900, 0, 0, 0, 0, 0);
+        assertEquals(920, fr.l);
+        assertEquals(360, fr.w);
+        // 页签离面板太远（左侧隔 >360，疑似误认聊天内容）→ 不并入
+        fr = WideLayoutHelper.frameRectUnion(920, 0, 360, 900, 5, 100, 220, 62, 48);
+        assertEquals(920, fr.l);
+        assertEquals(360, fr.w);
+        // 页签在面板上方太远（隔 >480）→ 不并入
+        fr = WideLayoutHelper.frameRectUnion(920, 900, 360, 900, 5, 944, 100, 62, 48);
+        assertEquals(900, fr.t);
+        assertEquals(900, fr.h);
+    }
+
+    @Test
+    public void shouldReframe_firstAlwaysThenOnlyOnRealChange() {
+        WideLayoutHelper.FrameRect fr = new WideLayoutHelper.FrameRect(920, 0, 360, 3120);
+        // 首次必取景
+        assertTrue(WideLayoutHelper.shouldReframe(0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, fr, 5, 944, 220, 62, 48));
+        // 无变化 / 小抖动（≤4）不重取
+        assertFalse(WideLayoutHelper.shouldReframe(1,
+                920, 0, 360, 3120, 5, 944, 220, 62, 48, fr, 5, 946, 222, 62, 48));
+        // rect 变化超阈值（动画结束落位）→ 重取
+        WideLayoutHelper.FrameRect moved = new WideLayoutHelper.FrameRect(880, 0, 400, 3120);
+        assertTrue(WideLayoutHelper.shouldReframe(1,
+                920, 0, 360, 3120, 5, 944, 220, 62, 48, moved, 5, 944, 220, 62, 48));
+        // 页签数变化（头部迟到渲染，0→5）→ 重取
+        assertTrue(WideLayoutHelper.shouldReframe(1,
+                920, 0, 360, 3120, 0, 0, 0, 0, 0, fr, 5, 944, 220, 62, 48));
+        // 页签落在上次取景框之外（左侧）→ 重取
+        assertTrue(WideLayoutHelper.shouldReframe(1,
+                920, 0, 360, 3120, 5, 944, 220, 62, 48, fr, 5, 700, 220, 62, 48));
+        // 达到次数上限 → 不再重取（防抖动循环）
+        assertFalse(WideLayoutHelper.shouldReframe(WideLayoutHelper.FRAME_MAX_COUNT,
+                920, 0, 360, 3120, 5, 944, 220, 62, 48, moved, 5, 944, 220, 62, 48));
+    }
+
     // ---------- debug26：文字缩放应用/恢复 ----------
 
     @Test

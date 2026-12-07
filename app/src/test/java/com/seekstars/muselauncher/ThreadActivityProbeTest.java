@@ -108,13 +108,14 @@ public class ThreadActivityProbeTest {
         assertTrue(s.contains("innerEl.parentElement"));
         assertTrue(s.contains("' inset-y-0 '"));
         assertTrue(s.contains("innerRect.width * 1.6"));
-        // 打开跳变滚顶一次：wasPanelOpen 门控 + scrollTop 置 0
-        assertTrue(s.contains("function scrollPanelToTop(root)"));
+        // 打开跳变滚顶：wasPanelOpen 门控 + scrollTop 置 0
+        // （debug32 起带 tabEl 参数并在打开后重试，见下方 debug32 断言）
+        assertTrue(s.contains("function scrollPanelToTop(root, tabEl)"));
         assertTrue(s.contains("if (po && !wasPanelOpen)"));
         assertTrue(s.contains("nodes[k].scrollTop = 0"));
         assertTrue(s.contains("wasPanelOpen = po"));
         // 页签检测：role=tab / aria-label 页签词 / 短文本精确命中
-        assertTrue(s.contains("function findTabs(root)"));
+        assertTrue(s.contains("function findTabs(root, panelRect)"));
         assertTrue(s.contains("role === 'tab'"));
         assertTrue(s.contains("TAB_RE"));
         assertTrue(s.contains("动态|审批|预定任务|身份|邮箱"));
@@ -123,6 +124,31 @@ public class ThreadActivityProbeTest {
         assertTrue(s.contains("panelTabL: panel ? panel.tabL : 0"));
         assertTrue(s.contains("panelScrollBefore: lastPanelScrollBefore"));
         assertTrue(s.contains("panelScrollAfter: lastPanelScrollAfter"));
+    }
+
+    @Test
+    public void script_panelSelfCorrectDebug32() {
+        String s = ThreadActivityProbe.buildStartScript();
+        // 滚顶重试：打开 tick 后再重试两 tick（约 1s/2s），关面板清零
+        assertTrue(s.contains("panelScrollRetry = 2"));
+        assertTrue(s.contains("else if (po && panelScrollRetry > 0)"));
+        assertTrue(s.contains("if (!po) panelScrollRetry = 0"));
+        // 滚顶对象扩大：祖先链 + document 滚动元素，只置 scrollTop>0
+        assertTrue(s.contains("root.parentElement"));
+        assertTrue(s.contains("document.scrollingElement"));
+        assertTrue(s.contains("document.documentElement"));
+        assertTrue(s.contains("document.body"));
+        assertTrue(s.contains("(nodes[k].scrollTop || 0) > 0"));
+        // 页签在视口外时 scrollIntoView 到顶部
+        assertTrue(s.contains("scrollIntoView({ block: 'start' })"));
+        // 页签外找：面板内找不到再到 document 内找相邻 role/aria 页签
+        assertTrue(s.contains("function collectTabs(root, panelRect, allowText)"));
+        assertTrue(s.contains("collectTabs(document, panelRect, false)"));
+        assertTrue(s.contains("function nearPanel(r, pr)"));
+        // 几何变化重发：rect/tab 超 4px 或页签数变化 → geomChanged 入发条件
+        assertTrue(s.contains("function panelGeomChanged(panel)"));
+        assertTrue(s.contains("Math.abs(g[i] - lastPanelGeom[i]) > 4"));
+        assertTrue(s.contains("sig !== lastSig || geomChanged"));
     }
 
     @Test

@@ -264,16 +264,27 @@ public class MainActivity extends AppCompatActivity {
      * （只针对进入时的那个 WebView/旁聊）；panelFactor 是进入时算的
      * 布局放大倍数（取景放大的钳制下限要用）；panelSeenOpen 记录本
      * 次面板模式里探针是否报过面板打开（没报过开就报关不算退出信
-     * 号，防刚进入时探针的 closed 把模式误退）；panelFramed 表示取
-     * 景变换已应用（只应用一次，防 rect 抖动反复缩放）；panelModeSession
-     * 每次进/出递增，作废挂起的返回键兜底延时任务。
+     * 号，防刚进入时探针的 closed 把模式误退）；panelFrameCount 与
+     * lastPanelFrame/lastPanelTab 各字段记录取景自校正状态（debug32：
+     * 同一会话最多取景 FRAME_MAX_COUNT 次，rect/tab 变化超阈值才
+     * 重取，防抖动）；panelModeSession 每次进/出递增，作废挂起的
+     * 返回键兜底延时任务。
      */
     private WebView panelModeWebView;
     private long panelModeAccountId = -1;
     private String panelModeThreadId;
     private double panelFactor = 1.0;
     private boolean panelSeenOpen;
-    private boolean panelFramed;
+    private int panelFrameCount;
+    private int lastPanelFrameL;
+    private int lastPanelFrameT;
+    private int lastPanelFrameW;
+    private int lastPanelFrameH;
+    private int lastPanelTabs;
+    private int lastPanelTabL;
+    private int lastPanelTabT;
+    private int lastPanelTabW;
+    private int lastPanelTabH;
     private int panelModeSession;
     /** blob 字节回传组装器 + 每（账号|状态|blobRef 组）最近一次请求时刻（debug20 冷却键含 ref，60 秒防重复触发） */
     private final CharmBlobAssembler charmBlobAssembler = new CharmBlobAssembler();
@@ -4359,7 +4370,7 @@ public class MainActivity extends AppCompatActivity {
         float density = getResources().getDisplayMetrics().density;
         panelFactor = WideLayoutHelper.computeFactor(wideBaseWidthPx(), density);
         panelSeenOpen = false;
-        panelFramed = false;
+        clearPanelFrameState();
         panelModeSession++;
         if (BuildConfig.DIAG) {
             DiagLog.log("CharmCard", "panelmode on acct=" + accountId + " reason=card-tap");
@@ -4390,41 +4401,80 @@ public class MainActivity extends AppCompatActivity {
         panelModeThreadId = null;
         panelFactor = 1.0;
         panelSeenOpen = false;
-        panelFramed = false;
+        clearPanelFrameState();
         panelModeSession++;
     }
 
+    /** 清取景自校正状态（debug32；进/出面板模式时调用） */
+    private void clearPanelFrameState() {
+        panelFrameCount = 0;
+        lastPanelFrameL = 0;
+        lastPanelFrameT = 0;
+        lastPanelFrameW = 0;
+        lastPanelFrameH = 0;
+        lastPanelTabs = 0;
+        lastPanelTabL = 0;
+        lastPanelTabT = 0;
+        lastPanelTabW = 0;
+        lastPanelTabH = 0;
+    }
+
     /**
-     * 取景放大（debug29）：探针报面板打开且带回面板 rect 后，把面板
-     * 区域放大贴满屏幕——布局宽保持 1280 不变，只换 WebView 的总
-     * 缩放与平移（换算在 WideLayoutHelper.frameScale/
-     * frameTranslation：scale2 = 屏幕CSS宽/面板CSS宽、钳
-     * [1/factor, 1.6]；平移让 rect 左/上缘对齐屏幕左/上缘）。网页
-     * 版状态屏在桌面布局里只是右侧边栏、直接看太小，取景后接近
-     * 官方 App 的全屏手机比例。只应用一次（panelFramed），防探针
-     * 后续回传的 rect 抖动反复缩放；退出面板模式时由
+     * 取景放大（debug29，debug32 自校正）：探针报面板打开且带回
+     * 面板 rect 后，把面板区域放大贴满屏幕——布局宽保持 1280
+     * 不变，只换 WebView 的总缩放与平移（换算在 WideLayoutHelper：
+     * frameRectUnion 先把 panel rect 与页签/头部区域取并集，防
+     * 头部落在 panel rect 之外被裁；frameScale 钳 [1/factor, 1.6]；
+     * frameTranslation 让并集左/上缘对齐屏幕左/上缘）。网页版
+     * 状态屏在桌面布局里只是右侧边栏、直接看太小，取景后接近
+     * 官方 App 的全屏手机比例。不再一生只取景一次：同一面板会话
+     * 内 rect/tab 变化超阈值时有限次重取景（shouldReframe，
+     * 最多 FRAME_MAX_COUNT 次），覆盖打开动画中途 rect、头部
+     * 迟到渲染等情况；无变化不重取，防抖动。退出面板模式时由
      * updateWideLayout 恢复分支一并复位。
      */
     private void applyPanelFraming(WebView wv, CharmHarvestStore.ParsedActivity ev) {
         panelSeenOpen = true;
-        if (panelFramed) return;
         if (ev.panelRectW <= 0 || ev.panelRectH <= 0) return;
+        WideLayoutHelper.FrameRect fr = WideLayoutHelper.frameRectUnion(
+                ev.panelRectL, ev.panelRectT, ev.panelRectW, ev.panelRectH,
+                ev.panelTabs, ev.panelTabL, ev.panelTabT, ev.panelTabW, ev.panelTabH);
+        if (!WideLayoutHelper.shouldReframe(panelFrameCount,
+                lastPanelFrameL, lastPanelFrameT, lastPanelFrameW, lastPanelFrameH,
+                lastPanelTabs, lastPanelTabL, lastPanelTabT, lastPanelTabW, lastPanelTabH,
+                fr, ev.panelTabs, ev.panelTabL, ev.panelTabT, ev.panelTabW, ev.panelTabH)) {
+            return;
+        }
         float density = getResources().getDisplayMetrics().density;
         double screenCss = WideLayoutHelper.cssWidthNow(wideBaseWidthPx(), density);
-        double scale2 = WideLayoutHelper.frameScale(ev.panelRectW, screenCss, panelFactor);
-        float tx = WideLayoutHelper.frameTranslation(ev.panelRectL, scale2, density);
-        float ty = WideLayoutHelper.frameTranslation(ev.panelRectT, scale2, density);
+        double scale2 = WideLayoutHelper.frameScale(fr.w, screenCss, panelFactor);
+        float tx = WideLayoutHelper.frameTranslation(fr.l, scale2, density);
+        float ty = WideLayoutHelper.frameTranslation(fr.t, scale2, density);
         wv.setScaleX((float) scale2);
         wv.setScaleY((float) scale2);
         wv.setTranslationX(tx);
         wv.setTranslationY(ty);
-        panelFramed = true;
+        panelFrameCount++;
+        lastPanelFrameL = fr.l;
+        lastPanelFrameT = fr.t;
+        lastPanelFrameW = fr.w;
+        lastPanelFrameH = fr.h;
+        lastPanelTabs = ev.panelTabs;
+        lastPanelTabL = ev.panelTabL;
+        lastPanelTabT = ev.panelTabT;
+        lastPanelTabW = ev.panelTabW;
+        lastPanelTabH = ev.panelTabH;
         if (BuildConfig.DIAG) {
-            DiagLog.log("CharmCard", "panel frame scale="
-                    + (Math.round(scale2 * 1000.0) / 1000.0)
+            DiagLog.log("CharmCard", (panelFrameCount <= 1 ? "panel frame" : "panel reframe")
+                    + " count=" + panelFrameCount
+                    + " scale=" + (Math.round(scale2 * 1000.0) / 1000.0)
                     + " tx=" + Math.round(tx) + " ty=" + Math.round(ty)
-                    + " rect=" + ev.panelRectL + "," + ev.panelRectT
-                    + " " + ev.panelRectW + "x" + ev.panelRectH);
+                    + " rect=" + fr.l + "," + fr.t + " " + fr.w + "x" + fr.h
+                    + " panelRect=" + ev.panelRectL + "," + ev.panelRectT
+                    + " " + ev.panelRectW + "x" + ev.panelRectH
+                    + " tabs=" + ev.panelTabs
+                    + " tabRect=" + ev.panelTabL + "," + ev.panelTabT
+                    + " " + ev.panelTabW + "x" + ev.panelTabH);
         }
     }
 

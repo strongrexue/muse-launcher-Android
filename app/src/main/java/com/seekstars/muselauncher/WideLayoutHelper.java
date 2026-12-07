@@ -157,6 +157,98 @@ public final class WideLayoutHelper {
         return (float) (-(edgeCss * density) * scale);
     }
 
+    // ---------- debug32 取景自校正：面板 rect 与页签/头部并集 + 重取景判定 ----------
+
+    /** 页签上方给头像+名字预留的头部高度（CSS px） */
+    public static final int FRAME_HEADER_RESERVE_CSS = 220;
+
+    /** 同一面板会话内最多取景次数（首次 + 有限次自校正，防抖动） */
+    public static final int FRAME_MAX_COUNT = 4;
+
+    /** rect/tabRect 变化超过此阈值（CSS px）才值得重取景/重发 */
+    public static final int FRAME_CHANGE_THRESHOLD_CSS = 4;
+
+    /** 取景矩形（CSS px），frameRectUnion 的返回值 */
+    public static final class FrameRect {
+        public final int l;
+        public final int t;
+        public final int w;
+        public final int h;
+
+        public FrameRect(int l, int t, int w, int h) {
+            this.l = l;
+            this.t = t;
+            this.w = w;
+            this.h = h;
+        }
+    }
+
+    /**
+     * 取景 rect = 面板 rect 与页签/头部区域的并集（debug32）。
+     * debug31 真机仍只见列表中段，说明页签/头部可能落在探针报的
+     * panel rect 之外（上方或左侧），宿主只按 panel rect 取景会把
+     * 它裁掉。页签有效且与面板相邻/重叠时：左缘取两者最小、右缘
+     * 取两者最大；上缘取 min(panelT, tabT - 头部预留)，把页签上方
+     * 的头像+名字一并框进来——tabT 已在 panelT 下方足够远（≥预留）
+     * 时上缘就是 panelT，不额外推高造成顶部空白。页签缺失/无效或
+     * 离面板太远（疑似误认聊天内容）时原样返回 panel rect。
+     */
+    public static FrameRect frameRectUnion(int panelL, int panelT, int panelW, int panelH,
+                                           int tabs, int tabL, int tabT, int tabW, int tabH) {
+        FrameRect panel = new FrameRect(panelL, panelT, panelW, panelH);
+        if (panelW <= 0 || panelH <= 0) return panel;
+        if (tabs <= 0 || tabW <= 0 || tabH <= 0) return panel;
+        int panelRight = panelL + panelW;
+        int panelBottom = panelT + panelH;
+        int tabRight = tabL + tabW;
+        int tabBottom = tabT + tabH;
+        // 相邻判定：页签在面板左侧最多隔 360、上方最多隔 480 才算
+        // 同一面板的头部/页签栏；更远视为误认，不并入取景
+        if (tabRight < panelL - 360 || tabL > panelRight + 80) return panel;
+        if (tabBottom < panelT - 480 || tabT > panelBottom + 80) return panel;
+        int l = Math.min(panelL, tabL);
+        int r = Math.max(panelRight, tabRight);
+        int t = Math.min(panelT, tabT - FRAME_HEADER_RESERVE_CSS);
+        int b = Math.max(panelBottom, tabBottom);
+        return new FrameRect(l, t, r - l, b - t);
+    }
+
+    /**
+     * 是否需要（重新）取景（debug32）：首次必取；之后同一面板会话
+     * 内最多 {@link #FRAME_MAX_COUNT} 次，且仅当并集 rect / tabRect
+     * 与上次取景所用值差异超过阈值、页签数变化、或页签落在上次
+     * 取景框之外时才重取。无变化不重取，防探针 rect 抖动反复缩放。
+     */
+    public static boolean shouldReframe(int frameCount,
+                                        int lastL, int lastT, int lastW, int lastH,
+                                        int lastTabs, int lastTabL, int lastTabT,
+                                        int lastTabW, int lastTabH,
+                                        FrameRect next, int nextTabs,
+                                        int nextTabL, int nextTabT,
+                                        int nextTabW, int nextTabH) {
+        if (next == null || next.w <= 0 || next.h <= 0) return false;
+        if (frameCount <= 0) return true;
+        if (frameCount >= FRAME_MAX_COUNT) return false;
+        int th = FRAME_CHANGE_THRESHOLD_CSS;
+        if (Math.abs(next.l - lastL) > th || Math.abs(next.t - lastT) > th
+                || Math.abs(next.w - lastW) > th || Math.abs(next.h - lastH) > th) {
+            return true;
+        }
+        if (nextTabs != lastTabs) return true;
+        if (Math.abs(nextTabL - lastTabL) > th || Math.abs(nextTabT - lastTabT) > th
+                || Math.abs(nextTabW - lastTabW) > th || Math.abs(nextTabH - lastTabH) > th) {
+            return true;
+        }
+        // 页签落在上次取景框之外（左/上/右；纵向下缘面板本身很高不判）
+        if (nextTabs > 0 && nextTabW > 0 && nextTabH > 0) {
+            if (nextTabL < lastL - th || nextTabT < lastT - th
+                    || nextTabL + nextTabW > lastL + lastW + th) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * debug26 闸门：宽布局生效时原生悬浮卡必须隐藏——宽布局下真卡已在
      * 页内顶部正中渲染，悬浮卡恰好同位压在它上面（topMargin 6dp +
