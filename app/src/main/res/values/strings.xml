@@ -174,9 +174,18 @@
     <string name="config_tags_hint">Comma-separated, e.g. Work, Main, Test</string>
     <string name="config_tags_note">Tags are used for sidebar filtering, up to 8 characters each.</string>
     <string name="config_save">Save</string>
-    <string name="webview_need_update_title">WebView Update Required</string>
-    <string name="webview_need_update_msg">Multi-account isolation requires Android System WebView 115 or higher.\nPlease update System WebView and reopen this app.</string>
-    <string name="webview_update_btn">Update</string>
+    <!-- WebView 内核升级（WebViewUpgrade）：华为 WebView 114 不满足多账号隔离，首跑流程 -->
+    <string name="kernel_title">WebView Kernel Upgrade Required</string>
+    <string name="kernel_status_choose">Huawei WebView is still 114; multi-account isolation requires 115 or higher. Try the installed Chrome 122 first; if that fails, download the kernel (about 200 MB).</string>
+    <string name="kernel_status_starting">Preparing kernel…</string>
+    <string name="kernel_status_downloading">Preparing kernel… %1$d%%</string>
+    <string name="kernel_status_done">Kernel ready. Restart to apply it.</string>
+    <string name="kernel_status_error">Failed: %1$s. Retry or try the other method.</string>
+    <string name="kernel_use_chrome">Use installed Chrome 122</string>
+    <string name="kernel_download">Download Google WebView 122</string>
+    <string name="kernel_retry">Retry</string>
+    <string name="kernel_try_other">Try the other method</string>
+    <string name="kernel_restart_now">Restart now</string>
     <string name="btn_exit">Exit</string>
     <!-- Global Settings -->
     <string name="gs_title">Global Settings</string>

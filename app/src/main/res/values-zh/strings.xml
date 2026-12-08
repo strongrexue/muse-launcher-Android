@@ -174,9 +174,18 @@
     <string name="config_tags_hint">用逗号分隔，如：电商, 主力, 测试</string>
     <string name="config_tags_note">标签用于侧栏搜索过滤，每个最多 8 个字符。</string>
     <string name="config_save">保存</string>
-    <string name="webview_need_update_title">需要更新 WebView</string>
-    <string name="webview_need_update_msg">多账号隔离需要 Android System WebView 115 或更高版本。\n请先更新系统 WebView 组件，再打开本应用。</string>
-    <string name="webview_update_btn">去更新</string>
+    <!-- WebView 内核升级（WebViewUpgrade）：华为 WebView 114 不满足多账号隔离，首跑流程 -->
+    <string name="kernel_title">需要升级 WebView 内核</string>
+    <string name="kernel_status_choose">华为 WebView 还是 114，多账号隔离需要 115 以上。先试试手机上已装的 Chrome 122，不行再下载内核（约 200MB）。</string>
+    <string name="kernel_status_starting">正在准备内核…</string>
+    <string name="kernel_status_downloading">正在准备内核… %1$d%%</string>
+    <string name="kernel_status_done">内核已就绪，重启后生效。</string>
+    <string name="kernel_status_error">失败：%1$s，可重试或换一种方式。</string>
+    <string name="kernel_use_chrome">使用已安装的 Chrome 122</string>
+    <string name="kernel_download">下载 Google WebView 122</string>
+    <string name="kernel_retry">重试</string>
+    <string name="kernel_try_other">换一种方式</string>
+    <string name="kernel_restart_now">立即重启</string>
     <string name="btn_exit">退出</string>
     <!-- 全局设置 -->
     <string name="gs_title">全局设置</string>
