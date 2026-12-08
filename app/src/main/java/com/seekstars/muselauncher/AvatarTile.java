@@ -25,13 +25,24 @@ import android.widget.TextView;
  * 文字头像：按实际字形宽度自动缩小字号（Paint.measureText），双字符不再换行/裁切，
  * CJK 与 Emoji 都按真实宽度计算；单行居中。
  * 图片头像：圆角 ImageView，CENTER_CROP 填满磁贴（与文字磁贴同圆角比例）。
+ *
+ * iOS 同款：文字头像不再是统一蓝底斜体 "m"——每个账号按 id 稳定取一对柔和
+ * 渐变色；没设自定义头像时显示账号名的首字（历史默认的 "m" 也按未设置处理）。
  */
 final class AvatarTile {
 
     /** 文本宽度预算（占磁贴边长比例），同时保证纵向不被裁切 */
     static final float WIDTH_BUDGET = 0.82f;
-    private static final Typeface SERIF_BOLD_ITALIC =
-            Typeface.create("serif", Typeface.BOLD_ITALIC);
+    /** 每账号固定柔和渐变（按账号 id 稳定取色），白字粗体 */
+    private static final int[][] AVATAR_GRADIENTS = {
+            {0xFF7C8CF8, 0xFFA78BFA},
+            {0xFF38BDF8, 0xFF818CF8},
+            {0xFF34D399, 0xFF22D3EE},
+            {0xFFFBBF24, 0xFFFB7185},
+            {0xFFF472B6, 0xFFA78BFA},
+            {0xFF60A5FA, 0xFF34D399},
+    };
+
     /** 缓存已算好的自适应字号，避免每次 renderAccounts 重复构建数十个 StaticLayout */
     private static final LruCache<String, Float> FIT_CACHE = new LruCache<>(64);
 
@@ -46,21 +57,54 @@ final class AvatarTile {
     static View create(Context c, int sizePx, float maxTextSp, Account a) {
         Bitmap bmp = a != null && a.hasImage ? AvatarStore.load(c, a.id) : null;
         if (bmp != null) return image(c, sizePx, bmp);
-        return text(c, sizePx, maxTextSp, a == null ? null : a.avatar);
+        return text(c, sizePx, maxTextSp, displayText(a), gradientFor(a));
+    }
+
+    /**
+     * 显示用头像文字：用户设过自定义头像（文字/Emoji）就用它；没设或还是历史默认
+     * 的 "m" 时用账号名的首字，名字也没有才回退 "m"。
+     */
+    static String displayText(Account a) {
+        String custom = a == null ? null : a.avatar;
+        if (custom != null && !custom.trim().isEmpty() && !"m".equals(custom.trim())) {
+            return normalize(custom);
+        }
+        String name = a == null ? null : a.name;
+        if (name != null && !name.trim().isEmpty()) {
+            return limit(name.trim(), 1);
+        }
+        return "m";
+    }
+
+    /** 按账号 id 稳定取渐变色，保证同一账号在各处颜色一致。 */
+    static int[] gradientFor(Account a) {
+        int idx = 0;
+        if (a != null) {
+            long h = a.id ^ (a.id >>> 32);
+            idx = (int) ((h & 0x7FFFFFFFL) % AVATAR_GRADIENTS.length);
+        }
+        return AVATAR_GRADIENTS[idx];
     }
 
     static TextView text(Context c, int sizePx, float maxTextSp, String raw) {
+        return text(c, sizePx, maxTextSp, raw, AVATAR_GRADIENTS[0]);
+    }
+
+    static TextView text(Context c, int sizePx, float maxTextSp, String raw, int[] colors) {
         TextView t = new TextView(c);
         String s = normalize(raw);
         t.setText(s);
-        t.setTypeface(SERIF_BOLD_ITALIC);
-        t.setTextColor(0xFF2F7CF6);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setTextColor(0xFFFFFFFF);
         t.setTextSize(TypedValue.COMPLEX_UNIT_PX,
                 fitTextSizePx(c, s, maxTextSp, sizePx));
         t.setSingleLine(true);
         t.setGravity(Gravity.CENTER);
         t.setIncludeFontPadding(false);
-        t.setBackgroundResource(R.drawable.bg_mtile);
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR, colors);
+        bg.setCornerRadius(sizePx * 0.275f);
+        t.setBackground(bg);
         t.setLayoutParams(new ViewGroup.LayoutParams(sizePx, sizePx));
         return t;
     }
@@ -109,7 +153,7 @@ final class AvatarTile {
         if (cached != null) return cached;
 
         TextPaint p = new TextPaint(Paint.ANTI_ALIAS_FLAG);
-        p.setTypeface(SERIF_BOLD_ITALIC);
+        p.setTypeface(Typeface.DEFAULT_BOLD);
         float maxPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, maxTextSp, dm);
         float budget = sizePx * WIDTH_BUDGET;
         Rect bounds = new Rect();

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- iOS 同款分段控件轨道：磨砂灰底，选中段用 bg_segment_selected 盖一层 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="@color/segment_bg" />
+    <corners android:radius="12dp" />
+</shape>

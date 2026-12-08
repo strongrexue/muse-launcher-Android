@@ -67,7 +67,7 @@ final class AccountJsonCodec {
             try {
                 JSONObject o = arr.getJSONObject(i);
                 Account a = new Account(o.getLong("id"), o.getString("name"));
-                a.avatar = o.optString("avatar", "m");
+                a.avatar = o.optString("avatar", "");
                 a.hasImage = o.optBoolean("hasImage", false);
                 a.hasBackground = o.optBoolean("has_background", false);
                 Object token = o.opt("shortcut_token");

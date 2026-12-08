@@ -6,8 +6,8 @@ import java.util.List;
 public class Account {
     public final long id;
     public String name;
-    /** 文字头像：1-2 个字符或 emoji，默认 "m"；设置图片头像后作为图片清除时的回退 */
-    public String avatar = "m";
+    /** 文字头像：1-2 个字符或 emoji，空表示未设置（显示账号名首字）；设置图片头像后作为图片清除时的回退 */
+    public String avatar = "";
 
     /** 图片头像：true 时使用 AvatarStore 保存的 acct_<id>.png（照片/SVG 转换而来） */
     public boolean hasImage;

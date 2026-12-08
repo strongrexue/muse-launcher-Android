@@ -94,6 +94,10 @@ import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
+import com.norman.webviewup.lib.UpgradeCallback;
+import com.norman.webviewup.lib.WebViewUpgrade;
+import com.norman.webviewup.lib.util.RestartUtil;
+
 import org.json.JSONObject;
 
 import java.io.File;
@@ -465,6 +469,10 @@ public class MainActivity extends AppCompatActivity {
     private float dragStartRawY;
     private float dragLastRawY;
     private int dragSlotHeight;
+    /** 左滑删除：本次触摸的起点与是否已触发（iOS 同款手势，触发后进删除确认态） */
+    private float swipeStartRawX;
+    private float swipeStartRawY;
+    private boolean swipeDeleteFired;
     private EditText renameInput;
     private long splashShownAt;
     private final Runnable hideSplashRunnable = this::hideSplash;
@@ -516,7 +524,7 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
 
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-            showWebViewUpgradeDialog();
+            showKernelSetup();
             return;
         }
         if (BuildConfig.DEBUG) {
@@ -531,6 +539,7 @@ public class MainActivity extends AppCompatActivity {
         rootFrame = findViewById(R.id.rootFrame);
         drawerLayout = findViewById(R.id.drawerLayout);
         drawerContent = findViewById(R.id.drawerContent);
+        applyDrawerWidth();
         rail = findViewById(R.id.rail);
         edgeSwipe = findViewById(R.id.edgeSwipe);
         mainContentArea = findViewById(R.id.mainContentArea);
@@ -1035,6 +1044,23 @@ public class MainActivity extends AppCompatActivity {
     public void onConfigurationChanged(@NonNull Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         cachedThemedContext = null;
+        applyDrawerWidth();
+    }
+
+    /**
+     * iOS 抽屉同款宽度：屏幕宽 ×0.72，钳制 260–320dp（iPhone 12 约 281dp，
+     * Pro Max 约 310dp）。旋转后 onConfigurationChanged 里重算。
+     */
+    private void applyDrawerWidth() {
+        if (drawerContent == null) return;
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int px = Math.round(screenW * 0.72f);
+        px = Math.max(dp(260), Math.min(dp(320), px));
+        ViewGroup.LayoutParams lp = drawerContent.getLayoutParams();
+        if (lp != null && lp.width != px) {
+            lp.width = px;
+            drawerContent.setLayoutParams(lp);
+        }
     }
 
     private void setDarkTheme(boolean dark, boolean showToast) {
@@ -1891,7 +1917,15 @@ public class MainActivity extends AppCompatActivity {
         if (rootFrame != null) rootFrame.setBackgroundColor(bg);
         if (drawerLayout != null) drawerLayout.setBackgroundColor(bg);
         if (rail != null) rail.setBackgroundColor(railBg);
-        if (drawerContent != null) drawerContent.setBackgroundColor(drawerBg);
+        if (drawerContent != null) {
+            // iOS 同款磨砂抽屉：半透明底（drawerBg 本身带透明度）+ 右侧大圆角。
+            // 注：Android 没有 Liquid Glass，这里用半透明 + DrawerLayout 遮罩近似磨砂；
+            // RenderEffect 真模糊只支持 API 31+ 且盖在实时 WebView 上开销大，不用。
+            GradientDrawable drawerBgDrawable = new GradientDrawable();
+            drawerBgDrawable.setColor(drawerBg);
+            drawerBgDrawable.setCornerRadii(new float[]{0, 0, dp(24), dp(24), dp(24), dp(24), 0, 0});
+            drawerContent.setBackground(drawerBgDrawable);
+        }
         if (mainContentArea != null) mainContentArea.setBackgroundColor(chatBg);
         if (webContainer != null) webContainer.setBackgroundColor(chatBg);
         if (emptyState != null) emptyState.setBackgroundColor(chatBg);
@@ -6465,14 +6499,17 @@ public class MainActivity extends AppCompatActivity {
             taskBoardPanel.setVisibility(showTasks ? View.VISIBLE : View.GONE);
         }
         Context tc = themedContext();
-        int grayText = ContextCompat.getColor(tc, R.color.btn_gray_text);
+        int selectedText = ContextCompat.getColor(tc, R.color.text_primary);
+        int unselectedText = ContextCompat.getColor(tc, R.color.text_muted);
         if (tabAccounts != null) {
-            tabAccounts.setBackground(ContextCompat.getDrawable(tc, showTasks ? R.drawable.bg_editbtn : R.drawable.bg_blue_btn));
-            tabAccounts.setTextColor(showTasks ? grayText : 0xFFFFFFFF);
+            tabAccounts.setBackground(showTasks ? null
+                    : ContextCompat.getDrawable(tc, R.drawable.bg_segment_selected));
+            tabAccounts.setTextColor(showTasks ? unselectedText : selectedText);
         }
         if (tabTasks != null) {
-            tabTasks.setBackground(ContextCompat.getDrawable(tc, showTasks ? R.drawable.bg_blue_btn : R.drawable.bg_editbtn));
-            tabTasks.setTextColor(showTasks ? 0xFFFFFFFF : grayText);
+            tabTasks.setBackground(showTasks
+                    ? ContextCompat.getDrawable(tc, R.drawable.bg_segment_selected) : null);
+            tabTasks.setTextColor(showTasks ? selectedText : unselectedText);
         }
     }
 
@@ -6809,7 +6846,7 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(10), dp(9), dp(10), dp(9));
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rlp.bottomMargin = dp(4);
@@ -6838,7 +6875,7 @@ public class MainActivity extends AppCompatActivity {
         // 重命名编辑态
         if (editId == a.id) {
             row.setBackground(ContextCompat.getDrawable(tc, R.drawable.bg_row));
-            row.addView(makeTile(tc, a, dp(40), 20f));
+            row.addView(makeTile(tc, a, dp(48), 20f));
 
             EditText input = new EditText(this);
             input.setText(a.name);
@@ -6879,10 +6916,10 @@ public class MainActivity extends AppCompatActivity {
             return row;
         }
 
-        // 常规态
+        // 常规态：iOS 同款一行 = 头像 + 名字 + 绿点副标题 + chevron
         row.setBackground(ContextCompat.getDrawable(tc, a.id == store.getCurrentId()
                 ? R.drawable.bg_row_active : R.drawable.bg_row));
-        row.addView(makeTile(tc, a, dp(40), 20f));
+        row.addView(makeTile(tc, a, dp(48), 20f));
 
         LinearLayout info = new LinearLayout(this);
         info.setOrientation(LinearLayout.VERTICAL);
@@ -6903,6 +6940,9 @@ public class MainActivity extends AppCompatActivity {
         String status = getString(a.logged ? R.string.status_logged : R.string.status_not_logged);
         String proxySrc = proxySourceText(a);
         if (proxySrc != null) status = status + " · " + proxySrc;
+        if (a.tags != null && !a.tags.isEmpty()) {
+            status = status + " · " + TextUtils.join(", ", a.tags);
+        }
         SpannableString ss = new SpannableString("●  " + status);
         ss.setSpan(new ForegroundColorSpan(a.logged ? colorGreen : colorDotOff),
                 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -6920,20 +6960,9 @@ public class MainActivity extends AppCompatActivity {
         if (pending != null && !pending.isEmpty()) {
             row.addView(makePendingBadge(tc, a, pending.size()));
         }
-        row.addView(makeIconBtn(tc, R.drawable.ic_settings, colorIcon, R.drawable.bg_rail_btn,
+        // iOS 同款：一行只有一个 chevron 进配置；重命名在配置页里改，删除走左滑。
+        row.addView(makeIconBtn(tc, R.drawable.ic_chevron_right, colorIcon, R.drawable.bg_rail_btn,
                 getString(R.string.cd_config), v -> openConfig(a.id)));
-        row.addView(makeIconBtn(tc, R.drawable.ic_pencil, colorIcon, R.drawable.bg_rail_btn,
-                getString(R.string.cd_rename), v -> {
-                    editId = a.id;
-                    confirmDelId = -1;
-                    renderAccounts();
-                }));
-        row.addView(makeIconBtn(tc, R.drawable.ic_trash, colorIcon, R.drawable.bg_rail_btn,
-                getString(R.string.cd_delete), v -> {
-                    confirmDelId = a.id;
-                    editId = -1;
-                    renderAccounts();
-                }));
 
         attachAccountDrag(row, a);
         row.setOnClickListener(v -> switchTo(a.id, true));
@@ -6952,11 +6981,28 @@ public class MainActivity extends AppCompatActivity {
             switch (ev.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     dragLastRawY = ev.getRawY();
+                    swipeStartRawX = ev.getRawX();
+                    swipeStartRawY = ev.getRawY();
+                    swipeDeleteFired = false;
                     break;
                 case MotionEvent.ACTION_MOVE:
                     if (draggingAccount && dragRow == v) {
                         onAccountDragMove(ev.getRawY());
                         return true;
+                    }
+                    // iOS 同款左滑删除：横向左滑超过 72dp 且明显横向移动时进删除确认态。
+                    // 长按拖动排序进行中不触发；触发后吞掉本次手势，避免误触切号。
+                    if (!swipeDeleteFired && !draggingAccount && editId == -1) {
+                        float dx = ev.getRawX() - swipeStartRawX;
+                        float dy = ev.getRawY() - swipeStartRawY;
+                        if (dx < -dp(72) && Math.abs(dx) > Math.abs(dy) * 1.5f) {
+                            swipeDeleteFired = true;
+                            confirmDelId = a.id;
+                            editId = -1;
+                            row.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                            renderAccounts();
+                            return true;
+                        }
                     }
                     break;
                 case MotionEvent.ACTION_UP:
@@ -7136,26 +7182,197 @@ public class MainActivity extends AppCompatActivity {
 
     // ---------- 其他 ----------
 
-    private void showWebViewUpgradeDialog() {
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.webview_need_update_title)
-                .setMessage(R.string.webview_need_update_msg)
-                .setCancelable(false)
-                .setPositiveButton(R.string.webview_update_btn, (d, w) -> {
-                    try {
-                        startActivity(new Intent(Intent.ACTION_VIEW,
-                                Uri.parse("market://details?id=com.google.android.webview")));
-                    } catch (Exception e) {
+    // ---------- WebView 内核升级首跑流程（WebViewUpgrade） ----------
+    //
+    // 华为 WebView 114 不满足 MULTI_PROFILE（多账号隔离要 115+），系统又不让切
+    // 实现。旧弹窗跳 Play 商店，在无 GMS 的华为上是死路，换成：先试手机上已装
+    // 的 Chrome 122 当内核（零下载），不行再下载 Google WebView 122；成功后
+    // 冷重启，Application 启动时提前换好内核，关卡即通过。
+    // 注意：这里在 setContentView 之前被调用，界面只有这个弹窗。
+
+    /** 内核首跑当前选择：0 未选 / 1 已装 Chrome / 2 下载 Google WebView 122 */
+    private int kernelChoice = KernelStore.KIND_NONE;
+    private AlertDialog kernelDialog;
+    private TextView kernelStatusView;
+    private ProgressBar kernelProgressView;
+    private Button kernelPrimaryBtn;
+    private Button kernelSecondaryBtn;
+    private boolean kernelCallbackRegistered;
+
+    /** 库的回调已在主线程投递；runOnUiThread 是防御性处理。 */
+    private final UpgradeCallback kernelCallback = new UpgradeCallback() {
+        @Override
+        public void onUpgradeProcess(float percent) {
+            runOnUiThread(() -> {
+                int p = Math.round(percent * 100);
+                if (kernelProgressView != null) {
+                    kernelProgressView.setVisibility(View.VISIBLE);
+                    kernelProgressView.setProgress(p);
+                }
+                if (kernelStatusView != null) {
+                    kernelStatusView.setText(getString(R.string.kernel_status_downloading, p));
+                }
+            });
+        }
+
+        @Override
+        public void onUpgradeComplete() {
+            runOnUiThread(() -> {
+                if (kernelProgressView != null) kernelProgressView.setProgress(100);
+                if (kernelStatusView != null) {
+                    kernelStatusView.setText(R.string.kernel_status_done);
+                }
+                if (kernelPrimaryBtn != null) {
+                    kernelPrimaryBtn.setVisibility(View.VISIBLE);
+                    kernelPrimaryBtn.setText(R.string.kernel_restart_now);
+                    kernelPrimaryBtn.setOnClickListener(v -> {
                         try {
-                            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(
-                                    "https://play.google.com/store/apps/details?id=com.google.android.webview")));
-                        } catch (Exception ignored) {
+                            RestartUtil.restart(getApplication());
+                        } catch (Throwable t) {
+                            finish();
                         }
-                    }
-                    finish();
-                })
+                    });
+                }
+                if (kernelSecondaryBtn != null) kernelSecondaryBtn.setVisibility(View.GONE);
+            });
+        }
+
+        @Override
+        public void onUpgradeError(Throwable throwable) {
+            runOnUiThread(() -> {
+                if (kernelStatusView != null) {
+                    String msg = throwable == null ? "" : String.valueOf(throwable.getMessage());
+                    kernelStatusView.setText(getString(R.string.kernel_status_error, msg));
+                }
+                if (kernelPrimaryBtn != null) {
+                    kernelPrimaryBtn.setVisibility(View.VISIBLE);
+                    kernelPrimaryBtn.setText(R.string.kernel_retry);
+                    kernelPrimaryBtn.setOnClickListener(v -> startKernelUpgrade(kernelChoice));
+                }
+                if (kernelSecondaryBtn != null) {
+                    kernelSecondaryBtn.setVisibility(View.VISIBLE);
+                    kernelSecondaryBtn.setText(R.string.kernel_try_other);
+                    kernelSecondaryBtn.setOnClickListener(v -> startKernelUpgrade(
+                            kernelChoice == KernelStore.KIND_CHROME_PACKAGE
+                                    ? KernelStore.KIND_DOWNLOAD_GOOGLE
+                                    : KernelStore.KIND_CHROME_PACKAGE));
+                }
+            });
+        }
+    };
+
+    private void ensureKernelCallback() {
+        if (!kernelCallbackRegistered) {
+            WebViewUpgrade.addUpgradeCallback(kernelCallback);
+            kernelCallbackRegistered = true;
+        }
+    }
+
+    /** 首跑弹窗：MULTI_PROFILE 不满足时在 onCreate 里调（setContentView 之前）。 */
+    private void showKernelSetup() {
+        kernelChoice = KernelStore.getKind(this);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(4), dp(8), dp(4), dp(4));
+
+        kernelStatusView = new TextView(this);
+        kernelStatusView.setTextSize(14f);
+        kernelStatusView.setTextColor(ContextCompat.getColor(this, R.color.text_primary));
+        kernelStatusView.setLineSpacing(dp(2), 1f);
+        root.addView(kernelStatusView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        kernelProgressView = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        kernelProgressView.setMax(100);
+        kernelProgressView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        plp.topMargin = dp(12);
+        root.addView(kernelProgressView, plp);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(16);
+        root.addView(btnRow, blp);
+
+        kernelPrimaryBtn = new Button(this);
+        kernelSecondaryBtn = new Button(this);
+        LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams b2 = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        b2.leftMargin = dp(8);
+        btnRow.addView(kernelPrimaryBtn, b1);
+        btnRow.addView(kernelSecondaryBtn, b2);
+
+        kernelDialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.kernel_title)
+                .setView(root)
+                .setCancelable(false)
                 .setNegativeButton(R.string.btn_exit, (d, w) -> finish())
                 .show();
+
+        if (WebViewUpgrade.isCompleted()) {
+            // 本进程 hook 已成但关卡仍不过（理论上不应发生）：直接给重启入口。
+            kernelCallback.onUpgradeComplete();
+        } else if (WebViewUpgrade.isProcessing()) {
+            // Application 启动时已经在跑（下载断点续传恢复中）：只挂回调看进度。
+            ensureKernelCallback();
+            int p = Math.round(WebViewUpgrade.getUpgradeProcess() * 100);
+            kernelProgressView.setVisibility(View.VISIBLE);
+            kernelProgressView.setProgress(p);
+            kernelStatusView.setText(getString(R.string.kernel_status_downloading, p));
+            kernelPrimaryBtn.setVisibility(View.GONE);
+            kernelSecondaryBtn.setVisibility(View.GONE);
+        } else if (WebViewUpgrade.isFailed() && WebViewUpgrade.getUpgradeError() != null) {
+            // Application 启动时试过一次已失败：先报失败原因，再给重试/换方式。
+            kernelCallback.onUpgradeError(WebViewUpgrade.getUpgradeError());
+        } else {
+            kernelStatusView.setText(R.string.kernel_status_choose);
+            kernelPrimaryBtn.setText(R.string.kernel_use_chrome);
+            kernelPrimaryBtn.setOnClickListener(v -> startKernelUpgrade(KernelStore.KIND_CHROME_PACKAGE));
+            kernelSecondaryBtn.setText(R.string.kernel_download);
+            kernelSecondaryBtn.setOnClickListener(v -> startKernelUpgrade(KernelStore.KIND_DOWNLOAD_GOOGLE));
+        }
+    }
+
+    /**
+     * 开始一次内核升级。每次都用 KernelStore 现造新 UpgradeSource：旧实例会
+     * 缓存上一次的失败，复用会直接回调失败。进行中时不重复触发，只看进度。
+     */
+    private void startKernelUpgrade(int kind) {
+        if (WebViewUpgrade.isProcessing()) {
+            ensureKernelCallback();
+            return;
+        }
+        if (WebViewUpgrade.isCompleted()) {
+            kernelCallback.onUpgradeComplete();
+            return;
+        }
+        kernelChoice = kind;
+        if (kind == KernelStore.KIND_CHROME_PACKAGE) {
+            KernelStore.selectChromePackage(this);
+        } else {
+            KernelStore.selectDownloadGoogle(this);
+        }
+        ensureKernelCallback();
+        if (kernelProgressView != null) {
+            kernelProgressView.setVisibility(View.VISIBLE);
+            kernelProgressView.setProgress(0);
+        }
+        if (kernelStatusView != null) {
+            kernelStatusView.setText(R.string.kernel_status_starting);
+        }
+        if (kernelPrimaryBtn != null) kernelPrimaryBtn.setVisibility(View.GONE);
+        if (kernelSecondaryBtn != null) kernelSecondaryBtn.setVisibility(View.GONE);
+        try {
+            WebViewUpgrade.upgrade(KernelStore.toUpgradeSource(getApplicationContext()));
+        } catch (Throwable t) {
+            kernelCallback.onUpgradeError(t);
+        }
     }
 
     private void toast(String msg) {

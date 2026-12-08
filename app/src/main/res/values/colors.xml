@@ -4,7 +4,8 @@
     <color name="bg">#F2F4F7</color>
     <color name="chat_bg">#FCFCFC</color>
     <color name="rail_bg">#EFF1F5</color>
-    <color name="drawer_bg">#F7F8FA</color>
+    <color name="drawer_bg">#E6F7F8FA</color>
+    <color name="segment_bg">#E4E8ED</color>
     <color name="card_bg">#FFFFFF</color>
     <color name="bubble">#FFFFFF</color>
     <color name="text_primary">#17191E</color>
