@@ -184,7 +184,9 @@
     <string name="kernel_use_chrome">Use installed Chrome 122</string>
     <string name="kernel_download">Download Google WebView 122</string>
     <string name="kernel_retry">Retry</string>
+    <string name="kernel_restart_retry">Restart and retry</string>
     <string name="kernel_try_other">Try the other method</string>
+    <string name="kernel_try_other_restart">Try the other method after restart</string>
     <string name="kernel_restart_now">Restart now</string>
     <string name="btn_exit">Exit</string>
     <!-- Global Settings -->

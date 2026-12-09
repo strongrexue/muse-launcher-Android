@@ -7243,22 +7243,57 @@ public class MainActivity extends AppCompatActivity {
                     String msg = throwable == null ? "" : String.valueOf(throwable.getMessage());
                     kernelStatusView.setText(getString(R.string.kernel_status_error, msg));
                 }
+                // 库里换内核失败后同进程内重试没有意义：replace 一旦跑到 checkWebView
+                // 那一步就会新建一个 WebView 做试探，进程里从此有了 WebView 实例，
+                // 再调 upgrade 必被 checkPreconditions 以
+                // "WebView only can replace before System WebView init" 拦住。
+                // 所以这里的重试一律冷重启，让 Application 在干净进程里重试。
                 if (kernelPrimaryBtn != null) {
                     kernelPrimaryBtn.setVisibility(View.VISIBLE);
-                    kernelPrimaryBtn.setText(R.string.kernel_retry);
-                    kernelPrimaryBtn.setOnClickListener(v -> startKernelUpgrade(kernelChoice));
+                    kernelPrimaryBtn.setText(R.string.kernel_restart_retry);
+                    kernelPrimaryBtn.setOnClickListener(v -> restartApp());
                 }
                 if (kernelSecondaryBtn != null) {
                     kernelSecondaryBtn.setVisibility(View.VISIBLE);
-                    kernelSecondaryBtn.setText(R.string.kernel_try_other);
-                    kernelSecondaryBtn.setOnClickListener(v -> startKernelUpgrade(
-                            kernelChoice == KernelStore.KIND_CHROME_PACKAGE
-                                    ? KernelStore.KIND_DOWNLOAD_GOOGLE
-                                    : KernelStore.KIND_CHROME_PACKAGE));
+                    kernelSecondaryBtn.setText(R.string.kernel_try_other_restart);
+                    kernelSecondaryBtn.setOnClickListener(v -> {
+                        int other = kernelChoice == KernelStore.KIND_CHROME_PACKAGE
+                                ? KernelStore.KIND_DOWNLOAD_GOOGLE
+                                : KernelStore.KIND_CHROME_PACKAGE;
+                        if (other == KernelStore.KIND_CHROME_PACKAGE) {
+                            KernelStore.selectChromePackage(MainActivity.this);
+                        } else {
+                            KernelStore.selectDownloadGoogle(MainActivity.this);
+                        }
+                        restartApp();
+                    });
                 }
             });
         }
     };
+
+    /** 下载阶段失败（还没进库里换内核，进程是干净的）：原地重试，断点续传继续下。 */
+    private void showDownloadError(Throwable throwable) {
+        runOnUiThread(() -> {
+            if (kernelStatusView != null) {
+                String msg = throwable == null ? "" : String.valueOf(throwable.getMessage());
+                kernelStatusView.setText(getString(R.string.kernel_status_error, msg));
+            }
+            if (kernelPrimaryBtn != null) {
+                kernelPrimaryBtn.setVisibility(View.VISIBLE);
+                kernelPrimaryBtn.setText(R.string.kernel_retry);
+                kernelPrimaryBtn.setOnClickListener(v -> startKernelUpgrade(kernelChoice));
+            }
+            if (kernelSecondaryBtn != null) {
+                kernelSecondaryBtn.setVisibility(View.VISIBLE);
+                kernelSecondaryBtn.setText(R.string.kernel_try_other);
+                kernelSecondaryBtn.setOnClickListener(v -> startKernelUpgrade(
+                        kernelChoice == KernelStore.KIND_CHROME_PACKAGE
+                                ? KernelStore.KIND_DOWNLOAD_GOOGLE
+                                : KernelStore.KIND_CHROME_PACKAGE));
+            }
+        });
+    }
 
     private void ensureKernelCallback() {
         if (!kernelCallbackRegistered) {
@@ -7382,7 +7417,7 @@ public class MainActivity extends AppCompatActivity {
                         }
                     });
                 } catch (Throwable t) {
-                    runOnUiThread(() -> kernelCallback.onUpgradeError(t));
+                    runOnUiThread(() -> showDownloadError(t));
                 }
             }).start();
             return;

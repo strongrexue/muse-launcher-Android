@@ -184,7 +184,9 @@
     <string name="kernel_use_chrome">使用已安装的 Chrome 122</string>
     <string name="kernel_download">下载 Google WebView 122</string>
     <string name="kernel_retry">重试</string>
+    <string name="kernel_restart_retry">重启后重试</string>
     <string name="kernel_try_other">换一种方式</string>
+    <string name="kernel_try_other_restart">换一种方式并重启</string>
     <string name="kernel_restart_now">立即重启</string>
     <string name="btn_exit">退出</string>
     <!-- 全局设置 -->
