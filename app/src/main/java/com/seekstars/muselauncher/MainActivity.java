@@ -96,7 +96,6 @@ import androidx.webkit.WebViewFeature;
 
 import com.norman.webviewup.lib.UpgradeCallback;
 import com.norman.webviewup.lib.WebViewUpgrade;
-import com.norman.webviewup.lib.util.RestartUtil;
 
 import org.json.JSONObject;
 
@@ -7227,7 +7226,7 @@ public class MainActivity extends AppCompatActivity {
                     kernelPrimaryBtn.setText(R.string.kernel_restart_now);
                     kernelPrimaryBtn.setOnClickListener(v -> {
                         try {
-                            RestartUtil.restart(getApplication());
+                            restartApp();
                         } catch (Throwable t) {
                             finish();
                         }
@@ -7319,7 +7318,7 @@ public class MainActivity extends AppCompatActivity {
             // 本进程 hook 已成但关卡仍不过（理论上不应发生）：直接给重启入口。
             kernelCallback.onUpgradeComplete();
         } else if (WebViewUpgrade.isProcessing()) {
-            // Application 启动时已经在跑（下载断点续传恢复中）：只挂回调看进度。
+            // Application 启动时已经在换内核：只挂回调看进度。
             ensureKernelCallback();
             int p = Math.round(WebViewUpgrade.getUpgradeProcess() * 100);
             kernelProgressView.setVisibility(View.VISIBLE);
@@ -7368,10 +7367,44 @@ public class MainActivity extends AppCompatActivity {
         }
         if (kernelPrimaryBtn != null) kernelPrimaryBtn.setVisibility(View.GONE);
         if (kernelSecondaryBtn != null) kernelSecondaryBtn.setVisibility(View.GONE);
+        if (kind == KernelStore.KIND_DOWNLOAD_GOOGLE && !KernelStore.isDownloaded(this)) {
+            // 库 0.1.0 没有下载源：先自己下载 APK（约 200MB，断点续传），下完再调库换内核。
+            new Thread(() -> {
+                try {
+                    KernelStore.downloadGoogleKernel(getApplicationContext(),
+                            p -> kernelCallback.onUpgradeProcess(p));
+                    runOnUiThread(() -> {
+                        ensureKernelCallback();
+                        try {
+                            WebViewUpgrade.upgrade(KernelStore.toUpgradeSource(getApplicationContext()));
+                        } catch (Throwable t) {
+                            kernelCallback.onUpgradeError(t);
+                        }
+                    });
+                } catch (Throwable t) {
+                    runOnUiThread(() -> kernelCallback.onUpgradeError(t));
+                }
+            }).start();
+            return;
+        }
         try {
             WebViewUpgrade.upgrade(KernelStore.toUpgradeSource(getApplicationContext()));
         } catch (Throwable t) {
             kernelCallback.onUpgradeError(t);
+        }
+    }
+
+    /** 冷重启：回启动页开新任务栈，再杀掉当前进程。新进程启动时 Application 会提前换好内核。 */
+    private void restartApp() {
+        try {
+            Intent intent = getPackageManager().getLaunchIntentForPackage(getPackageName());
+            if (intent != null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                startActivity(intent);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            android.os.Process.killProcess(android.os.Process.myPid());
         }
     }
 
