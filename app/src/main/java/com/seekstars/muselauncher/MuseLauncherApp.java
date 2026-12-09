@@ -17,6 +17,14 @@ import com.norman.webviewup.lib.source.UpgradeSource;
  *
  * hook 失败绝不能导致启动崩溃：全部 try/catch，失败时 MainActivity 的
  * MULTI_PROFILE 关卡会拦住并给出首跑流程。
+ *
+ * 启动崩溃断循环（2026-12-09 白屏闪退修复）：换核后的新内核在鸿蒙上建
+ * WebView 可能原生崩溃，且崩溃发生在 MainActivity 画内容之前（白屏）。
+ * 所以这里在换核前写启动标记，MainActivity 首页面加载完成时清掉；下次
+ * 启动发现标记还在，说明上次没跑到首页面就死了，直接进安全模式（跳过换
+ * 核钩子、系统内核 114 单账号打开），不再重复撞墙。Java 未捕获异常另外
+ * 写一份堆栈到 kernel/last_crash.txt 供排查；原生崩溃抓不到堆栈，靠标
+ * 记断循环。
  */
 public class MuseLauncherApp extends Application {
 
@@ -25,6 +33,18 @@ public class MuseLauncherApp extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        installCrashCapture();
+        boolean crashedLastTime = KernelStore.hasStartupMarker(this);
+        boolean safeMode = crashedLastTime || KernelStore.isSafeMode(this);
+        if (safeMode) {
+            // 上次启动崩溃过，或已在安全模式：跳过换核钩子，不写新标记。
+            // 安全模式本身崩了也不会循环，因为 safeMode 位一直置位，
+            // 直到用户在弹窗里点“重试内核”或一次正常启动成功把它清掉。
+            KernelStore.setSafeMode(this, true);
+            Log.w(TAG, "safe mode: skip kernel upgrade (crashedLastTime=" + crashedLastTime + ")");
+            return;
+        }
+        KernelStore.writeStartupMarker(this);
         try {
             UpgradeSource source = KernelStore.toUpgradeSource(this);
             if (source != null) {
@@ -34,5 +54,20 @@ public class MuseLauncherApp extends Application {
             // 钩子在鸿蒙 4.2 上是否生效未经实测；失败只记日志，不阻断启动。
             Log.w(TAG, "WebView kernel upgrade failed at startup", t);
         }
+    }
+
+    /** 抓 Java 未捕获异常写文件，再交给原来的 handler（不吞崩溃）。 */
+    private void installCrashCapture() {
+        final Thread.UncaughtExceptionHandler prev =
+                Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, t) -> {
+            try {
+                KernelStore.writeLastCrash(this, t);
+            } catch (Throwable ignored) {
+            }
+            if (prev != null) {
+                prev.uncaughtException(thread, t);
+            }
+        });
     }
 }

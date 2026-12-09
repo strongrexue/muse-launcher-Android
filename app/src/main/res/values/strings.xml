@@ -189,6 +189,11 @@
     <string name="kernel_try_other">Try the other method</string>
     <string name="kernel_try_other_restart">Try the other method after restart</string>
     <string name="kernel_restart_now">Restart now</string>
+    <string name="safe_mode_title">Safe mode</string>
+    <string name="safe_mode_message">The last launch crashed while switching the WebView kernel, so the app opened with the system kernel in single-account mode (accounts are not isolated). Tap Retry kernel to try the new kernel again.</string>
+    <string name="safe_mode_retry_kernel">Retry kernel</string>
+    <string name="safe_mode_continue">Continue with one account</string>
+    <string name="safe_mode_toast_switch_blocked">Safe mode: only the current account is available. Retry the kernel to restore multi-account.</string>
     <string name="btn_exit">Exit</string>
     <!-- Global Settings -->
     <string name="gs_title">Global Settings</string>

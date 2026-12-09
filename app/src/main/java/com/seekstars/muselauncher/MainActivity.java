@@ -522,8 +522,10 @@ public class MainActivity extends AppCompatActivity {
         LocaleHelper.applyLanguage(store.getLanguage());
         super.onCreate(savedInstanceState);
 
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
-                && !(WebViewUpgrade.isCompleted() && isUpgradedKernelActive())) {
+        safeMode = KernelStore.isSafeMode(this);
+        if (!safeMode
+                && !WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+                && !(WebViewUpgrade.isCompleted() && isUpgradeVersionActive())) {
             showKernelSetup();
             return;
         }
@@ -534,7 +536,14 @@ public class MainActivity extends AppCompatActivity {
         setContentView(R.layout.activity_main);
         webViews = new LruAccountRegistry<>(resolveWebViewCapacity());
         checkStoreNotice();
-        profileStore = ProfileStore.getInstance();
+        try {
+            profileStore = ProfileStore.getInstance();
+        } catch (Throwable t) {
+            // 安全模式（系统内核 114）下 ProfileStore 可能不可用；留空，
+            // 各处读 Profile 都有 null 保护，账号 WebView 走默认 Profile。
+            profileStore = null;
+            Log.w("MuseLauncher", "ProfileStore unavailable", t);
+        }
 
         rootFrame = findViewById(R.id.rootFrame);
         drawerLayout = findViewById(R.id.drawerLayout);
@@ -891,6 +900,14 @@ public class MainActivity extends AppCompatActivity {
         if (savedInstanceState == null && launchIntent != null && !shortcutIntent)
             handleLaunchExtras(launchIntent);
         if (shortcutIntent) consumeShortcutIntent(launchIntent);
+
+        // 无账号时不会建 WebView，直接算启动成功（清启动标记）。
+        if (store.all().isEmpty()) {
+            markStartupSucceeded();
+        }
+        if (safeMode) {
+            showSafeModeDialog();
+        }
     }
 
     @Override
@@ -991,6 +1008,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void dumpAuthState() {
+        if (profileStore == null) return;
         for (Account a : store.all()) {
             Profile p = profileStore.getProfile(profileName(a.id));
             String cookies = null;
@@ -2064,11 +2082,16 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void syncThemeCookie(long accountId) {
-        if (profileStore == null) return;
         try {
-            Profile p = profileStore.getProfile(profileName(accountId));
-            if (p == null) return;
-            CookieManager cm = p.getCookieManager();
+            CookieManager cm;
+            if (safeMode) {
+                cm = CookieManager.getInstance();
+            } else {
+                if (profileStore == null) return;
+                Profile p = profileStore.getProfile(profileName(accountId));
+                if (p == null) return;
+                cm = p.getCookieManager();
+            }
             String existing = cm.getCookie(START_URL);
             cm.setCookie(START_URL, ThemeCookieHelper.buildClearHostThemeCookieHeader());
             cm.setCookie(START_URL, ThemeCookieHelper.buildThemeCookieHeader(existing, darkTheme));
@@ -2340,6 +2363,7 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                markStartupSucceeded();
                 webLoaded.put((int) a.id, true);
                 // 旁聊宽布局：加载完成兜底校正（重载/前进后退）
                 updateWideLayout(view, a.id, url);
@@ -2517,20 +2541,29 @@ public class MainActivity extends AppCompatActivity {
                 handleWebDownload(downloadWebView, a.id, url, userAgent, contentDisposition, mimeType));
         wv.setOnLongClickListener(v -> handleWebLongClick(downloadWebView, a.id));
 
-        // Profile 必须在任何页面加载前设置，且每个 WebView 只能设置一次
-        try {
-            WebViewCompat.setProfile(wv, profileName(a.id));
-        } catch (Exception e) {
-            wv.destroy();
-            toast(getString(R.string.toast_profile_create_failed, e.getMessage()));
-            return null;
+        // Profile 必须在任何页面加载前设置，且每个 WebView 只能设置一次。
+        // 安全模式（系统内核 114、无 MULTI_PROFILE）跳过：用默认 Profile 单账号跑。
+        if (!safeMode) {
+            try {
+                WebViewCompat.setProfile(wv, profileName(a.id));
+            } catch (Exception e) {
+                wv.destroy();
+                toast(getString(R.string.toast_profile_create_failed, e.getMessage()));
+                return null;
+            }
         }
 
         // 允许第三方 Cookie（muse.ai 空间 iframe 托管在 *.metaaiusercontent.com，默认禁用三方 Cookie 会导致空间打不开）
+        // 安全模式没有账号 Profile，用默认 CookieManager。
         try {
-            Profile p = profileStore.getProfile(profileName(a.id));
-            if (p != null) {
-                CookieManager cm = p.getCookieManager();
+            CookieManager cm;
+            if (safeMode || profileStore == null) {
+                cm = CookieManager.getInstance();
+            } else {
+                Profile p = profileStore.getProfile(profileName(a.id));
+                cm = p != null ? p.getCookieManager() : null;
+            }
+            if (cm != null) {
                 cm.setAcceptCookie(true);
                 cm.setAcceptThirdPartyCookies(wv, true);
             }
@@ -2558,11 +2591,14 @@ public class MainActivity extends AppCompatActivity {
         final WebView child = new WebView(this);
         WebSettings cs = child.getSettings();
         cs.setJavaScriptEnabled(true);
-        try {
-            WebViewCompat.setProfile(child, profileName(accountId));
-        } catch (Exception e) {
-            child.destroy();
-            return false;
+        // 安全模式没有账号 Profile：跳过绑定，子窗口用默认 Profile。
+        if (!safeMode) {
+            try {
+                WebViewCompat.setProfile(child, profileName(accountId));
+            } catch (Exception e) {
+                child.destroy();
+                return false;
+            }
         }
         transientPopups.add(child);
         final boolean[] routed = {false};
@@ -6061,6 +6097,14 @@ public class MainActivity extends AppCompatActivity {
     private boolean switchTo(long id, boolean animate) {
         Account a = store.findById(id);
         if (a == null) return false;
+        // 安全模式：单账号，默认 Profile 不隔离，切号会串登录态，直接拦住。
+        if (safeMode) {
+            Long cur = store.getCurrentId();
+            if (cur != null && cur >= 0 && id != cur.longValue()) {
+                toast(getString(R.string.safe_mode_toast_switch_blocked));
+                return false;
+            }
+        }
         Account previous = store.findById(store.getCurrentId());
         // 先按网络感知的回退规则同步应用生效代理（不等待探测），随后异步探测定案
         ProxyResolver.Result initial = ProxyHelper.networkAwareFallback(a);
@@ -7198,6 +7242,14 @@ public class MainActivity extends AppCompatActivity {
     private Button kernelPrimaryBtn;
     private Button kernelSecondaryBtn;
     private boolean kernelCallbackRegistered;
+    /**
+     * 安全模式：上次启动在换核/建 WebView 时崩溃，Application 已跳过换核钩子。
+     * 本次启动用系统内核 114、默认 Profile 单账号打开；切号被拦（会串登录态），
+     * 直到用户在弹窗里点“重试内核”或一次正常启动成功把它清掉。
+     */
+    private boolean safeMode;
+    /** 启动标记已清（首页面加载完成或无账号），只做一次。 */
+    private boolean startupMarkedOk;
 
     /** 库的回调已在主线程投递；runOnUiThread 是防御性处理。 */
     private final UpgradeCallback kernelCallback = new UpgradeCallback() {
@@ -7351,9 +7403,9 @@ public class MainActivity extends AppCompatActivity {
                 .show();
 
         if (WebViewUpgrade.isCompleted()) {
-            // hook 已成，但关卡仍不过：先拿真实 WebView 的 UA 验新内核是否真的在用。
+            // hook 已成，但关卡仍不过：读库里替换包的版本号验新内核是否真的在用。
             // 验过就直接给重启入口；验不过说明替换没生效，不能谎报“已就绪”。
-            if (isUpgradedKernelActive()) {
+            if (isUpgradeVersionActive()) {
                 kernelCallback.onUpgradeComplete();
             } else {
                 kernelCallback.onUpgradeError(
@@ -7381,35 +7433,48 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 换核完成后，用一个真实 WebView 的 UA 验新内核是否真的在用。鸿蒙上查版本号的接口
-     * （WebViewFeature.isFeatureSupported 内部走 getCurrentWebViewPackage）不走被
-     * hook 的服务，换核成功后仍报旧内核 114，关卡会误判、无限要求重启。UA 是实际加
-     * 载的 provider 拼出来的，是地面真相：新内核 122，华为旧内核 114。
-     * 只在换核已完成时调：这时库里的 checkWebView 早已建过 WebView，进程本来就
-     * 是“已初始化”状态，再建一个试探 WebView 不会多污染什么；换核未完成时绝不调，
-     * 否则试探 WebView 自己就把进程毒了，后面换核再也进不去。
+     * 换核是否真的生效：读库里已替换的内核包版本号（换核时库已解析好，不用
+     * 再建 WebView）。之前用真实 WebView 的 UA 验（isUpgradedKernelActive），
+     * 但在鸿蒙上、setContentView 之前建 WebView 会原生崩溃（白屏闪退），
+     * 所以改成读库里的版本号。版本号是库换核时加载的替换包信息，不是系统
+     * getCurrentWebViewPackage（鸿蒙上那个接口绕过 hook、永远报旧内核 114）。
      */
-    private boolean isUpgradedKernelActive() {
-        WebView probe = null;
+    private boolean isUpgradeVersionActive() {
         try {
-            probe = new WebView(this);
-            String ua = probe.getSettings().getUserAgentString();
-            if (ua == null) return false;
-            int i = ua.indexOf("Chrome/");
-            if (i < 0) return false;
-            int j = i + "Chrome/".length();
-            int k = j;
-            while (k < ua.length() && Character.isDigit(ua.charAt(k))) k++;
-            if (k == j) return false;
-            int major = Integer.parseInt(ua.substring(j, k));
-            return major >= 115;
+            String v = WebViewUpgrade.getUpgradeWebViewVersion();
+            if (v == null) return false;
+            int dot = v.indexOf('.');
+            String majorStr = dot < 0 ? v : v.substring(0, dot);
+            return Integer.parseInt(majorStr) >= 115;
         } catch (Throwable t) {
             return false;
-        } finally {
-            if (probe != null) {
-                try { probe.destroy(); } catch (Throwable ignored) {}
-            }
         }
+    }
+
+    /** 启动成功：首页面加载完成（或无账号）时调一次。清启动标记；非安全模式
+     *  启动才清安全模式位（安全模式启动成功不代表内核修好了，不能清）。 */
+    private void markStartupSucceeded() {
+        if (startupMarkedOk) return;
+        startupMarkedOk = true;
+        KernelStore.clearStartupMarker(this);
+        if (!safeMode) {
+            KernelStore.clearSafeMode(this);
+        }
+    }
+
+    /** 安全模式弹窗：解释为什么单账号，并给“重试内核”的出口。 */
+    private void showSafeModeDialog() {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.safe_mode_title)
+                .setMessage(R.string.safe_mode_message)
+                .setPositiveButton(R.string.safe_mode_retry_kernel, (d, w) -> {
+                    KernelStore.clearSafeMode(this);
+                    KernelStore.clearStartupMarker(this);
+                    restartApp();
+                })
+                .setNegativeButton(R.string.safe_mode_continue, (d, w) -> d.dismiss())
+                .setCancelable(false)
+                .show();
     }
 
     /**

@@ -189,6 +189,11 @@
     <string name="kernel_try_other">换一种方式</string>
     <string name="kernel_try_other_restart">换一种方式并重启</string>
     <string name="kernel_restart_now">立即重启</string>
+    <string name="safe_mode_title">安全模式</string>
+    <string name="safe_mode_message">上次启动在切换 WebView 内核时崩溃了，所以这次用系统内核以单账号模式打开（账号之间不隔离）。点“重试内核”可以再试一次新内核。</string>
+    <string name="safe_mode_retry_kernel">重试内核</string>
+    <string name="safe_mode_continue">继续单账号</string>
+    <string name="safe_mode_toast_switch_blocked">安全模式下只能用当前账号，重试内核后恢复多账号。</string>
     <string name="btn_exit">退出</string>
     <!-- 全局设置 -->
     <string name="gs_title">全局设置</string>

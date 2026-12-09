@@ -2,6 +2,7 @@ package com.seekstars.muselauncher;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.util.Log;
 
 import com.norman.webviewup.lib.source.UpgradeFileSource;
 import com.norman.webviewup.lib.source.UpgradePackageSource;
@@ -52,6 +53,79 @@ public class KernelStore {
     private static final String PREFS = "kernel_store";
     private static final String KEY_KIND = "kernel_kind";
     private static final String KEY_VERSION = "kernel_version";
+    /**
+     * 安全模式：上次启动在换核/建 WebView 时崩溃，认为新内核在本机不可用。
+     * 置位后 Application 跳过换核钩子，MainActivity 以系统内核 114 单账号
+     * （默认 Profile，不做账号隔离）打开；用户在弹窗里点“重试内核”可清掉
+     * 本位并冷重启再试一次。正常启动成功（首页面加载完成）时自动清掉。
+     */
+    private static final String KEY_SAFE_MODE = "kernel_safe_mode";
+
+    public static boolean isSafeMode(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_SAFE_MODE, false);
+    }
+
+    public static void setSafeMode(Context ctx, boolean on) {
+        prefs(ctx).edit().putBoolean(KEY_SAFE_MODE, on).apply();
+    }
+
+    public static void clearSafeMode(Context ctx) {
+        prefs(ctx).edit().remove(KEY_SAFE_MODE).apply();
+    }
+
+    /**
+     * 启动崩溃标记：正常启动时在换核钩子前写下，首页面加载完成时清掉。
+     * 下次启动发现标记还在，说明上次启动没跑到首页面加载完成就死了（Java
+     * 异常或 native 崩溃），直接进安全模式，不再重复换核撞墙。
+     * 原生崩溃抓不到堆栈，但这个标记跨进程能看到，所以能断循环。
+     */
+    public static File getStartupMarkerFile(Context ctx) {
+        return new File(ctx.getFilesDir(), "kernel/startup_marker");
+    }
+
+    public static boolean hasStartupMarker(Context ctx) {
+        return getStartupMarkerFile(ctx).exists();
+    }
+
+    public static void writeStartupMarker(Context ctx) {
+        try {
+            File f = getStartupMarkerFile(ctx);
+            File dir = f.getParentFile();
+            if (dir != null && !dir.exists()) dir.mkdirs();
+            try (FileOutputStream out = new FileOutputStream(f)) {
+                out.write(String.valueOf(System.currentTimeMillis()).getBytes());
+            }
+        } catch (IOException ignored) {
+        }
+    }
+
+    public static void clearStartupMarker(Context ctx) {
+        try {
+            File f = getStartupMarkerFile(ctx);
+            if (f.exists()) f.delete();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 上次 Java 未捕获异常的堆栈（原生崩溃写不到这里，靠启动标记断循环）。 */
+    public static File getLastCrashFile(Context ctx) {
+        return new File(ctx.getFilesDir(), "kernel/last_crash.txt");
+    }
+
+    public static void writeLastCrash(Context ctx, Throwable t) {
+        try {
+            File f = getLastCrashFile(ctx);
+            File dir = f.getParentFile();
+            if (dir != null && !dir.exists()) dir.mkdirs();
+            StringBuilder sb = new StringBuilder();
+            sb.append("time=").append(System.currentTimeMillis()).append('\n');
+            sb.append(Log.getStackTraceString(t));
+            try (FileOutputStream out = new FileOutputStream(f)) {
+                out.write(sb.toString().getBytes());
+            }
+        } catch (Exception ignored) {
+        }
+    }
 
     private KernelStore() {
     }
