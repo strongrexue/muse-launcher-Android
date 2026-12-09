@@ -6,3 +6,10 @@
 }
 -keep class com.caverock.androidsvg.** { *; }
 -dontwarn com.caverock.androidsvg.**
+
+# WebViewUpgrade 靠运行时注解（@ClassType/@ClassName/@Method…）+ 反射驱动 hook，
+# 库自带的 proguard.txt 是空的，不加 keep 规则 R8 会把它的类混淆掉（a0.a 这类名字），
+# 注解在运行时读不到，升级时直接抛 NullPointerException（Mate 60 实测 2026-12-09）。
+# 必须整包保留原名 + 注解。
+-keep class com.norman.webviewup.** { *; }
+-keepattributes *Annotation*
