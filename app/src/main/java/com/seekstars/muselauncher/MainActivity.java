@@ -7381,7 +7381,6 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-    /**
      * 换核完成后，用一个真实 WebView 的 UA 验新内核是否真的在用。鸿蒙上查版本号的接口
      * （WebViewFeature.isFeatureSupported 内部走 getCurrentWebViewPackage）不走被
      * hook 的服务，换核成功后仍报旧内核 114，关卡会误判、无限要求重启。UA 是实际加
