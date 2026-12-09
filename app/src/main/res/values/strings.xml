@@ -180,6 +180,7 @@
     <string name="kernel_status_starting">Preparing kernel…</string>
     <string name="kernel_status_downloading">Preparing kernel… %1$d%%</string>
     <string name="kernel_status_done">Kernel ready. Restart to apply it.</string>
+    <string name="kernel_status_not_applied">Kernel replaced but the new kernel did not take effect (the system still uses the old one). Restart and retry, or try the other method.</string>
     <string name="kernel_status_error">Failed: %1$s. Retry or try the other method.</string>
     <string name="kernel_use_chrome">Use installed Chrome 122</string>
     <string name="kernel_download">Download Google WebView 122</string>

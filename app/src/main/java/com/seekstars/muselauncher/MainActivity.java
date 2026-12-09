@@ -522,7 +522,8 @@ public class MainActivity extends AppCompatActivity {
         LocaleHelper.applyLanguage(store.getLanguage());
         super.onCreate(savedInstanceState);
 
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+                && !(WebViewUpgrade.isCompleted() && isUpgradedKernelActive())) {
             showKernelSetup();
             return;
         }
@@ -7350,8 +7351,14 @@ public class MainActivity extends AppCompatActivity {
                 .show();
 
         if (WebViewUpgrade.isCompleted()) {
-            // 本进程 hook 已成但关卡仍不过（理论上不应发生）：直接给重启入口。
-            kernelCallback.onUpgradeComplete();
+            // hook 已成，但关卡仍不过：先拿真实 WebView 的 UA 验新内核是否真的在用。
+            // 验过就直接给重启入口；验不过说明替换没生效，不能谎报“已就绪”。
+            if (isUpgradedKernelActive()) {
+                kernelCallback.onUpgradeComplete();
+            } else {
+                kernelCallback.onUpgradeError(
+                        new RuntimeException(getString(R.string.kernel_status_not_applied)));
+            }
         } else if (WebViewUpgrade.isProcessing()) {
             // Application 启动时已经在换内核：只挂回调看进度。
             ensureKernelCallback();
@@ -7370,6 +7377,39 @@ public class MainActivity extends AppCompatActivity {
             kernelPrimaryBtn.setOnClickListener(v -> startKernelUpgrade(KernelStore.KIND_CHROME_PACKAGE));
             kernelSecondaryBtn.setText(R.string.kernel_download);
             kernelSecondaryBtn.setOnClickListener(v -> startKernelUpgrade(KernelStore.KIND_DOWNLOAD_GOOGLE));
+        }
+    }
+
+    /**
+    /**
+     * 换核完成后，用一个真实 WebView 的 UA 验新内核是否真的在用。鸿蒙上查版本号的接口
+     * （WebViewFeature.isFeatureSupported 内部走 getCurrentWebViewPackage）不走被
+     * hook 的服务，换核成功后仍报旧内核 114，关卡会误判、无限要求重启。UA 是实际加
+     * 载的 provider 拼出来的，是地面真相：新内核 122，华为旧内核 114。
+     * 只在换核已完成时调：这时库里的 checkWebView 早已建过 WebView，进程本来就
+     * 是“已初始化”状态，再建一个试探 WebView 不会多污染什么；换核未完成时绝不调，
+     * 否则试探 WebView 自己就把进程毒了，后面换核再也进不去。
+     */
+    private boolean isUpgradedKernelActive() {
+        WebView probe = null;
+        try {
+            probe = new WebView(this);
+            String ua = probe.getSettings().getUserAgentString();
+            if (ua == null) return false;
+            int i = ua.indexOf("Chrome/");
+            if (i < 0) return false;
+            int j = i + "Chrome/".length();
+            int k = j;
+            while (k < ua.length() && Character.isDigit(ua.charAt(k))) k++;
+            if (k == j) return false;
+            int major = Integer.parseInt(ua.substring(j, k));
+            return major >= 115;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (probe != null) {
+                try { probe.destroy(); } catch (Throwable ignored) {}
+            }
         }
     }
 

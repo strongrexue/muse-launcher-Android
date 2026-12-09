@@ -180,6 +180,7 @@
     <string name="kernel_status_starting">正在准备内核…</string>
     <string name="kernel_status_downloading">正在准备内核… %1$d%%</string>
     <string name="kernel_status_done">内核已就绪，重启后生效。</string>
+    <string name="kernel_status_not_applied">内核已替换，但新内核未生效（系统仍在用旧内核），请重启后重试，或换一种方式。</string>
     <string name="kernel_status_error">失败：%1$s，可重试或换一种方式。</string>
     <string name="kernel_use_chrome">使用已安装的 Chrome 122</string>
     <string name="kernel_download">下载 Google WebView 122</string>
